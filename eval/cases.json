@@ -1,0 +1,59 @@
+{
+  "version": 3,
+  "notes": "Eval cases. Checks must hold for any reasoner (heuristic, Ollama, Claude), so they test behaviour, not one planner's exact output. v2 replaced two v1 checks that only the heuristic planner passed. 'expect_doc' is a substring that should appear in the URL of at least one doc_search result. 'needs_book' cases are skipped unless RA_EXTRA_DOCS points at the AI Engineering book.",
+  "retrieval": [
+    {"query": "langgraph checkpointer thread", "expect_doc": "langgraph.md#checkpointers-and-threads"},
+    {"query": "conditional edges router", "expect_doc": "langgraph.md#nodes-and-edges"},
+    {"query": "reducer append messages", "expect_doc": "langgraph.md#state-and-reducers"},
+    {"query": "pause graph human approval", "expect_doc": "langgraph.md#human-in-the-loop"},
+    {"query": "recursion limit loop", "expect_doc": "langgraph.md#loops-and-recursion-limit"},
+    {"query": "react reasoning acting tool calls", "expect_doc": "agent_design_patterns.md#react"},
+    {"query": "planner executor steps", "expect_doc": "agent_design_patterns.md#plan-and-execute"},
+    {"query": "tool errors fallback", "expect_doc": "agent_design_patterns.md#"},
+    {"query": "BM25 term frequency", "expect_doc": "retrieval_augmented_generation.md#term-based-retrieval"},
+    {"query": "chunk size overlap", "expect_doc": "retrieval_augmented_generation.md#chunking"},
+    {"query": "evaluating rag recall faithfulness", "expect_doc": "retrieval_augmented_generation.md#evaluating-rag"},
+    {"query": "reranker cross encoder hybrid", "expect_doc": "retrieval_augmented_generation.md#hybrid-retrieval-and-reranking"},
+    {"query": "warehouse picking put-away", "expect_doc": "manufacturing_systems.md#wms"},
+    {"query": "shop floor work orders OEE", "expect_doc": "manufacturing_systems.md#mes"},
+    {"query": "bill of materials MRP", "expect_doc": "manufacturing_systems.md#erp"},
+    {"query": "hallucination", "expect_doc": ".pdf#page=", "needs_book": true},
+    {"query": "finetuning versus prompt engineering", "expect_doc": ".pdf#page=", "needs_book": true},
+    {"query": "AI judge evaluation bias", "expect_doc": ".pdf#page=", "needs_book": true}
+  ],
+  "conversations": [
+    {
+      "name": "follow-up resolves pronoun",
+      "turns": [
+        {"ask": "What is retrieval-augmented generation?", "route": "research"},
+        {"ask": "How do you evaluate it?", "route": "research", "plan_mentions": "retrieval"}
+      ]
+    },
+    {
+      "name": "recap answered from memory",
+      "turns": [
+        {"ask": "What is LangGraph?", "route": "research"},
+        {"ask": "Which sources have you used so far?", "route": "answer"}
+      ]
+    },
+    {
+      "name": "comparison is split into sub-queries",
+      "turns": [
+        {"ask": "Compare ERP and MES", "route": "research", "plan_mentions_all": ["erp", "mes"]}
+      ]
+    },
+    {
+      "name": "small talk gets a reply, not research",
+      "turns": [
+        {"ask": "hi", "route": "answer", "no_citations": true},
+        {"ask": "thanks!", "route": "answer", "no_citations": true}
+      ]
+    },
+    {
+      "name": "nonsense question ends gracefully",
+      "turns": [
+        {"ask": "Zxqv plorbtastic wumble?", "no_citations": true}
+      ]
+    }
+  ]
+}

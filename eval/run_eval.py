@@ -1,0 +1,107 @@
+"""Small offline eval: scores retrieval and graph behaviour with exact checks.
+
+    python -m eval.run_eval
+
+It scores two components on their own, so a failure can be traced to a step:
+
+1. Retrieval: does doc_search return the expected section in its top k results?
+2. Conversations: does the graph take the expected route, resolve follow-ups,
+   cite only sources it actually retrieved, and fail gracefully?
+
+Everything runs offline (web tools disabled) so the numbers are repeatable.
+Answer quality (faithfulness, helpfulness) needs a judge or human review and is
+listed under "what I'd improve" in WRITEUP.md.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from research_agent.config import load_settings
+from research_agent.graph import ResearchAgent, open_checkpointer
+from research_agent.tools import ToolRegistry
+
+CASES = Path(__file__).with_name("cases.json")
+
+
+def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) -> tuple[int, int, list[str]]:
+    passed, total, failures = 0, 0, []
+    for case in cases:
+        if case.get("needs_book") and not has_book:
+            continue
+        total += 1
+        result = registry.run("doc_search", case["query"])
+        urls = [item["url"] for item in result.items]
+        if any(case["expect_doc"] in u for u in urls):
+            passed += 1
+        else:
+            failures.append(f"retrieval '{case['query']}': wanted {case['expect_doc']}, got {urls}")
+    return passed, total, failures
+
+
+def eval_conversations(cases: list[dict], agent: ResearchAgent) -> tuple[int, int, list[str]]:
+    passed, total, failures = 0, 0, []
+    for i, conv in enumerate(cases):
+        thread = f"eval-{i}"
+        for turn in conv["turns"]:
+            total += 1
+            state = agent.ask(thread, turn["ask"])
+            problems = []
+            if "route" in turn and state.get("route") != turn["route"]:
+                problems.append(f"route {state.get('route')} != {turn['route']}")
+            if "plan_mentions" in turn and not any(turn["plan_mentions"] in s["query"].lower() for s in state.get("plan", [])):
+                problems.append(f"no plan query mentions '{turn['plan_mentions']}'")
+            plan_text = " ".join(s["query"].lower() for s in state.get("plan", []))
+            for word in turn.get("plan_mentions_all", []):
+                if word not in plan_text:
+                    problems.append(f"plan never mentions '{word}'")
+            if turn.get("no_citations") and re.search(r"\[\d+\]", state.get("answer", "")):
+                problems.append("answer cites sources for a question that has none")
+            if not state.get("answer", "").strip():
+                problems.append("empty answer")
+            if "answer_contains" in turn and turn["answer_contains"] not in state.get("answer", ""):
+                problems.append(f"answer lacks '{turn['answer_contains']}'")
+            # Every citation in a research answer must point at a source retrieved in this thread.
+            known = {s["id"] for s in state.get("sources", [])}
+            cited = {int(n) for n in re.findall(r"\[(\d+)\]", state.get("answer", ""))}
+            if cited - known:
+                problems.append(f"cites unknown sources {sorted(cited - known)}")
+            if problems:
+                failures.append(f"{conv['name']} / '{turn['ask']}': " + "; ".join(problems))
+            else:
+                passed += 1
+    return passed, total, failures
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    data = json.loads(CASES.read_text(encoding="utf-8"))
+    # Offline heuristic by default so runs are free and repeatable.
+    # Pass --llm ollama (local model) or --llm claude (paid API) to score a model instead.
+    llm_mode = sys.argv[sys.argv.index("--llm") + 1] if "--llm" in sys.argv else "heuristic"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = load_settings(offline=True, llm_mode=llm_mode, db_path=str(Path(tmp) / "eval.sqlite"))
+        agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
+        print(f"reasoner: {agent.reasoner_label}")
+        has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
+
+        r_pass, r_total, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
+        c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
+        agent.checkpointer.conn.close()
+
+    print(f"eval cases v{data['version']} | book indexed: {has_book}")
+    print(f"retrieval hit@{settings.max_results}: {r_pass}/{r_total}")
+    print(f"conversation turns:  {c_pass}/{c_total}")
+    for f in r_fail + c_fail:
+        print(f"  FAIL {f}")
+    return 0 if not (r_fail or c_fail) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
