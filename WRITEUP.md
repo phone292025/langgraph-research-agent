@@ -57,9 +57,9 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 
 ## Evaluation
 
-`eval/run_eval.py` scores two components separately with exact checks. Retrieval: does `doc_search` return the expected section in its top 3 (15 cases, plus 3 more when the book is indexed). Conversation: does each turn take the expected route, cover every subject in its plan, cite only sources it retrieved, skip research for small talk, and fail gracefully (8 turns). Both the heuristic and `qwen3:8b` score 18/18 and 8/8.
+`eval/run_eval.py` scores two components separately with exact checks. Retrieval: does `doc_search` return the expected section in its top 3 (15 cases, plus 3 more when the book is indexed). Conversation: does each turn take the expected route, cover every subject in its plan, cite only sources it retrieved, skip research for small talk, and fail gracefully (8 turns). Both the heuristic and `qwen3:8b` score 15/15 on retrieval (18/18 with the book indexed) and 8/8 on conversation. The book isn't in the repo, so a fresh clone runs the 15 knowledge-base cases.
 
-Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show.
+Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show. Version 3, the current one, adds a turn that says "hi" and checks that the agent replies without researching or citing, after the model planned a web search for a greeting.
 
 These cases check behaviour and catch regressions. They don't measure answer quality, and the local model has a quality problem they miss: asked for LangGraph's limitations, it wrote plausible general claims and cited a source that doesn't make them. Catching that needs a faithfulness judge.
 

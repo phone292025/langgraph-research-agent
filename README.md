@@ -95,7 +95,7 @@ To see error handling: `$env:RA_FAIL_TOOLS="web_search"; python main.py`. The tr
 ## Tests and eval
 
 ```powershell
-python -m pytest -q       # 21 offline tests: routing, persistence, fallbacks, loop cap, Ollama client
+python -m pytest -q       # 31 offline tests: routing, persistence, fallbacks, loop cap, Ollama client
 python -m eval.run_eval   # retrieval hit rate and conversation checks from eval/cases.json
 ```
 
