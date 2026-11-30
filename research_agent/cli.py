@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--thread", default="default", help="conversation id; reuse it to continue a conversation")
     parser.add_argument("--ask", help="ask one question and exit")
     parser.add_argument("--offline", action="store_true", default=None, help="disable web_search and wikipedia")
-    parser.add_argument("--llm", choices=["auto", "claude", "ollama", "heuristic"], help="which reasoner to use")
+    parser.add_argument("--llm", choices=["auto", "ollama", "heuristic"], help="which reasoner to use")
     parser.add_argument("--quiet", action="store_true", help="hide the per-node trace")
     args = parser.parse_args(argv)
 

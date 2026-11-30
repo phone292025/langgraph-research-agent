@@ -15,10 +15,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 @dataclass(frozen=True)
 class Settings:
-    # Claude model used by the planner and responder when an API key is present.
-    model: str = "claude-opus-5-5"
-    # "auto" picks Claude if an API key is set, else a local Ollama model if one is running,
-    # else the offline heuristic reasoner. "claude", "ollama" and "heuristic" force one.
+    # "auto" uses a local Ollama model if one is running, else the offline heuristic
+    # reasoner. "ollama" and "heuristic" force one.
     llm_mode: str = "auto"
     # Local model settings, used when llm_mode resolves to Ollama.
     ollama_model: str = "qwen3:8b"
@@ -39,16 +37,6 @@ class Settings:
     # They are read in place and never copied into the project.
     extra_docs: tuple[str, ...] = ()
 
-    @property
-    def has_claude_credentials(self) -> bool:
-        return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"))
-
-    @property
-    def use_claude(self) -> bool:
-        if self.llm_mode == "claude":
-            return True
-        return self.llm_mode == "auto" and self.has_claude_credentials
-
     def with_overrides(self, **kwargs) -> "Settings":
         clean = {k: v for k, v in kwargs.items() if v is not None}
         return replace(self, **clean)
@@ -62,7 +50,6 @@ def load_settings(**overrides) -> Settings:
     """Build Settings from RA_* environment variables, then apply keyword overrides."""
     fail = {t.strip() for t in os.getenv("RA_FAIL_TOOLS", "").split(",") if t.strip()}
     base = Settings(
-        model=os.getenv("RA_MODEL", Settings.model),
         llm_mode=os.getenv("RA_LLM", Settings.llm_mode),
         ollama_model=os.getenv("RA_OLLAMA_MODEL", Settings.ollama_model),
         ollama_url=os.getenv("RA_OLLAMA_URL", Settings.ollama_url),

@@ -1,6 +1,6 @@
 """Scripted demo for the video: a multi-step query, follow-ups, a restart and a tool outage.
 
-    python demo.py            # uses Claude if ANTHROPIC_API_KEY is set, otherwise offline heuristic
+    python demo.py            # uses a local Ollama model if one is running, otherwise offline heuristic
 
 What it shows, in order:
 1. A multi-step research question (planner -> several tools -> evaluator -> responder).

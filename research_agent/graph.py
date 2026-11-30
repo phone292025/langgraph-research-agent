@@ -11,7 +11,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .config import Settings, load_settings
 from .nodes import build_nodes, route_after_evaluator, route_after_planner
-from .reasoners import ClaudeReasoner, HeuristicReasoner, OllamaReasoner, Reasoner
+from .reasoners import HeuristicReasoner, OllamaReasoner, Reasoner
 from .state import ResearchState, new_turn_input
 from .tools import ToolRegistry
 
@@ -45,15 +45,13 @@ def open_checkpointer(db_path: str) -> SqliteSaver:
 
 def make_reasoner(settings: Settings) -> tuple[Reasoner, str]:
     """Pick the reasoner for these settings. Returns it with a one-line description of why."""
-    if settings.use_claude:
-        return ClaudeReasoner(settings.model), f"Claude ({settings.model})"
     if settings.llm_mode in {"auto", "ollama"}:
         ok, reason = OllamaReasoner.available(settings.ollama_model, settings.ollama_url)
         if ok:
             return OllamaReasoner(settings.ollama_model, settings.ollama_url), f"local Ollama ({settings.ollama_model})"
         if settings.llm_mode == "ollama":
             return HeuristicReasoner(), f"offline heuristic, because {reason}"
-        return HeuristicReasoner(), f"offline heuristic (no API key; {reason})"
+        return HeuristicReasoner(), f"offline heuristic ({reason})"
     return HeuristicReasoner(), "offline heuristic"
 
 

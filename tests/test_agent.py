@@ -115,9 +115,9 @@ def test_no_results_loops_then_answers_gracefully(settings):
 
 
 class BrokenReasoner:
-    """Stands in for Claude when the API is down."""
+    """Stands in for a model whose server is down."""
 
-    name = "claude"
+    name = "ollama"
 
     def plan(self, ctx):
         raise ConnectionError("API unreachable")

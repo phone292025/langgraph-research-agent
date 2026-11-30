@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "notes": "Eval cases. Checks must hold for any reasoner (heuristic, Ollama, Claude), so they test behaviour, not one planner's exact output. v2 replaced two v1 checks that only the heuristic planner passed. 'expect_doc' is a substring that should appear in the URL of at least one doc_search result. 'needs_book' cases are skipped unless RA_EXTRA_DOCS points at the AI Engineering book.",
+  "notes": "Eval cases. Checks must hold for any reasoner (heuristic or Ollama), so they test behaviour, not one planner's exact output. v2 replaced two v1 checks that only the heuristic planner passed. 'expect_doc' is a substring that should appear in the URL of at least one doc_search result. 'needs_book' cases are skipped unless RA_EXTRA_DOCS points at the AI Engineering book.",
   "retrieval": [
     {"query": "langgraph checkpointer thread", "expect_doc": "langgraph.md#checkpointers-and-threads"},
     {"query": "conditional edges router", "expect_doc": "langgraph.md#nodes-and-edges"},

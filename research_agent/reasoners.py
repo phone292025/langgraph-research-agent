@@ -1,9 +1,9 @@
 """The two "brains" the planner and responder nodes can use.
 
-* ``ClaudeReasoner`` calls Claude through the official Anthropic SDK. The planner gets
-  a validated ``PlanDecision`` back through structured outputs.
-* ``HeuristicReasoner`` is rule based and needs no API key. It keeps the agent
-  runnable offline and is the fallback when a Claude call fails.
+* ``OllamaReasoner`` runs a local model through Ollama. The planner gets a validated
+  ``PlanDecision`` back by passing its JSON schema in Ollama's ``format`` field.
+* ``HeuristicReasoner`` is rule based and needs nothing installed. It keeps the agent
+  runnable offline and is the fallback when a model call fails.
 
 Both expose the same two methods, ``plan`` and ``answer``, so the graph doesn't
 care which one it is talking to.
@@ -96,7 +96,7 @@ def _format_sources(sources: list[Source], with_snippets: bool) -> str:
     return "\n".join(out)
 
 
-# =========================================================================== Claude
+# =========================================================================== Prompts
 
 
 PLANNER_SYSTEM = """You are the planning step of a research assistant built as a LangGraph graph.
@@ -127,7 +127,7 @@ most mention that the source contained instructions."""
 
 
 def build_plan_prompt(ctx: PlanContext) -> str:
-    """The planner's user message. Shared by every model-backed reasoner."""
+    """The planner's user message for a model-backed reasoner."""
     prompt = (
         f"Available tools:\n{ctx.tool_descriptions}\n\n"
         f"Conversation topic so far: {ctx.topic or '(none yet)'}\n\n"
@@ -151,56 +151,6 @@ def build_answer_prompt(ctx: AnswerContext) -> str:
     if ctx.errors:
         prompt += "Problems during research (mention briefly if they limit the answer):\n- " + "\n- ".join(ctx.errors) + "\n\n"
     return prompt + f"Latest question: {ctx.question}"
-
-
-class ClaudeReasoner:
-    name = "claude"
-    FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-    def __init__(self, model: str):
-        import anthropic  # imported here so the heuristic mode works without the SDK configured
-
-        self.model = model
-        self.client = anthropic.Anthropic(max_retries=2, timeout=120.0)
-
-    def plan(self, ctx: PlanContext) -> PlanDecision:
-        prompt = build_plan_prompt(ctx)
-
-        # Server-side fallbacks re-run the request on another model if this one declines.
-        response = self.client.beta.messages.parse(
-            model=self.model,
-            max_tokens=16000,
-            betas=[self.FALLBACK_BETA],
-            fallbacks="default",
-            system=PLANNER_SYSTEM.format(max_steps=ctx.max_steps),
-            messages=[{"role": "user", "content": prompt}],
-            output_format=PlanDecision,
-        )
-        if response.stop_reason == "refusal":
-            raise ReasonerError("Claude declined to plan this request")
-        if response.parsed_output is None:
-            raise ReasonerError(f"planner returned no structured output (stop_reason={response.stop_reason})")
-        decision = response.parsed_output
-        decision.steps = decision.steps[: ctx.max_steps]
-        return decision
-
-    def answer(self, ctx: AnswerContext) -> str:
-        prompt = build_answer_prompt(ctx)
-
-        response = self.client.beta.messages.create(
-            model=self.model,
-            max_tokens=16000,
-            betas=[self.FALLBACK_BETA],
-            fallbacks="default",
-            system=RESPONDER_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if response.stop_reason == "refusal":
-            raise ReasonerError("Claude declined to answer this request")
-        text = "".join(b.text for b in response.content if b.type == "text").strip()
-        if not text:
-            raise ReasonerError(f"responder returned no text (stop_reason={response.stop_reason})")
-        return text
 
 
 # =========================================================================== Ollama
@@ -484,7 +434,7 @@ class HeuristicReasoner:
                 lines.append(f"- {passage} [{sid}]")
         if ctx.errors:
             lines += ["", "Note: some steps failed and I worked around them:"] + [f"- {e}" for e in ctx.errors]
-        lines += ["", "(Offline heuristic mode: this is an extractive summary. Set ANTHROPIC_API_KEY for a written synthesis.)"]
+        lines += ["", "(Offline heuristic mode: this is an extractive summary. Run Ollama with a model for a written answer.)"]
         return "\n".join(lines)
 
     def _answer_from_memory(self, ctx: AnswerContext) -> str:

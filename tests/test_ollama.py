@@ -124,8 +124,6 @@ def test_unreachable_server_or_missing_model_is_reported(monkeypatch, fake):
 
 
 def test_auto_mode_picks_ollama_when_running(fake, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     fake([])
     reasoner, label = make_reasoner(Settings(llm_mode="auto"))
     assert isinstance(reasoner, OllamaReasoner) and "qwen3:8b" in label

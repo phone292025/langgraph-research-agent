@@ -82,7 +82,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     data = json.loads(CASES.read_text(encoding="utf-8"))
     # Offline heuristic by default so runs are free and repeatable.
-    # Pass --llm ollama (local model) or --llm claude (paid API) to score a model instead.
+    # Pass --llm ollama to score the local model instead.
     llm_mode = sys.argv[sys.argv.index("--llm") + 1] if "--llm" in sys.argv else "heuristic"
 
     with tempfile.TemporaryDirectory() as tmp:
