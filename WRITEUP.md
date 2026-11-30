@@ -13,7 +13,7 @@ graph TD
     responder --> END([end])
 
     researcher --- tools[["ToolRegistry<br/>web_search · wikipedia · doc_search"]]
-    planner --- brain[["Reasoner<br/>Claude · local Ollama · offline heuristic"]]
+    planner --- brain[["Reasoner<br/>local Ollama model · offline heuristic"]]
     responder --- brain
     END -. "state saved per thread_id" .- db[("SQLite checkpointer")]
 ```
@@ -35,11 +35,11 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 
 **A deterministic evaluator.** It counts sources and gaps instead of asking a model "is this enough?", so it is free and testable, but it can't judge relevance.
 
-**Three reasoners behind one interface.** `ClaudeReasoner`, `OllamaReasoner` and `HeuristicReasoner` all implement `plan()` and `answer()`, and the graph doesn't know which one it has. In auto mode the agent uses Claude if an API key is set, then a local model through Ollama if one is running, then the rule-based heuristic. The heuristic needs nothing installed, keeps the tests deterministic and free, and is the fallback whenever a model call fails or returns an invalid plan.
+**Reasoners behind one interface.** `OllamaReasoner` and `HeuristicReasoner` both implement `plan()` and `answer()`, and the graph doesn't know which one it has. The agent uses a local Ollama model when one is running, and the rule-based heuristic otherwise. The heuristic needs nothing installed, keeps the tests deterministic, and is the fallback whenever a model call fails or returns an invalid plan.
 
-**Local model against hosted model.** I developed against `qwen3:8b` on a laptop RTX 5070 (8 GB, 100% on GPU). It is free and keeps every prompt on the machine. With the model loaded, a plan takes 4 to 6 seconds, an answer 6 to 9, and a research turn 10 to 21 seconds including tool calls. Loading the model the first time took 79 seconds. The trade-off is quality: an 8B model follows instructions less reliably than Claude (see below). I couldn't test the Claude path for lack of an API key; it shares the prompts and schema with the Ollama path, which is tested end to end.
+**A local model.** I developed against `qwen3:8b` on a laptop RTX 5070 (8 GB, 100% on GPU). It is free and keeps every prompt on the machine. With the model loaded, a plan takes 4 to 6 seconds, an answer 6 to 9, and a research turn 10 to 21 seconds including tool calls. Loading the model the first time took 79 seconds. The trade-off is quality: an 8B model follows instructions less reliably than a large hosted model, so code checks its output (below).
 
-**Structured output for the plan.** The planner's output is a Pydantic `PlanDecision`. Claude gets it through the SDK's structured output support, and Ollama gets the same JSON schema in its `format` field, which constrains generation to valid JSON. Tool names are a `Literal`, so neither model can name a tool that doesn't exist. The planner node still checks every step against the registry, because the heuristic path and future tools bypass that schema.
+**Structured output for the plan.** The planner returns a Pydantic `PlanDecision`, and Ollama gets its JSON schema in the `format` field, which constrains generation to valid JSON. Tool names are a `Literal`, so the model can't name a tool that doesn't exist, and the planner node still checks every step against the registry.
 
 **Code checks what models get wrong.** The real local model made mistakes no fake server showed. Each fix is a deterministic check with a regression test:
 

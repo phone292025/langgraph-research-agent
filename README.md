@@ -45,11 +45,10 @@ On macOS or Linux, activate with `source .venv/bin/activate` and use `cp`.
 
 ### Choosing the model
 
-The planner and responder can run on three reasoners. With `RA_LLM=auto` (the default) the agent picks the first one available:
+The planner and responder can run on two reasoners. With `RA_LLM=auto` (the default) the agent picks the first one available:
 
-1. **Claude** (`claude-opus-5-5`) when `ANTHROPIC_API_KEY` is set.
-2. **A local model through Ollama** (`qwen3:8b` by default) when the Ollama app is running and the model is pulled. Free, and nothing leaves your machine.
-3. **The offline heuristic reasoner**: rule-based planning and an extractive summary with citations. It needs nothing installed, and it is the fallback whenever a model call fails or returns an invalid plan.
+1. **A local model through Ollama** (`qwen3:8b` by default) when the Ollama app is running and the model is pulled. Free, and nothing leaves your machine.
+2. **The offline heuristic reasoner**: rule-based planning and an extractive summary with citations. It needs nothing installed, and it is the fallback whenever a model call fails or returns an invalid plan.
 
 The first line of output names the reasoner in use and, if it fell back, why.
 
@@ -64,9 +63,7 @@ python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY` | unset | Turns on Claude for planning and answering |
-| `RA_MODEL` | `claude-opus-5-5` | Claude model id |
-| `RA_LLM` | `auto` | `auto`, `claude`, `ollama` or `heuristic` |
+| `RA_LLM` | `auto` | `auto`, `ollama` or `heuristic` |
 | `RA_OLLAMA_MODEL` | `qwen3:8b` | Ollama model name |
 | `RA_OLLAMA_URL` | `http://localhost:11434` | Ollama server address |
 | `RA_EXTRA_DOCS` | unset | Extra `.md`, `.txt` or `.pdf` files or folders for `doc_search`, separated by `;` |
@@ -102,7 +99,7 @@ python -m pytest -q       # 21 offline tests: routing, persistence, fallbacks, l
 python -m eval.run_eval   # retrieval hit rate and conversation checks from eval/cases.json
 ```
 
-Both run without network access or an API key. The Ollama tests use a fake HTTP server. `python -m eval.run_eval --llm ollama` runs the conversation checks against the local model, and `--llm claude` against Claude (paid API calls).
+Both run without network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed. `python -m eval.run_eval --llm ollama` runs the conversation checks against the local model.
 
 ## Project layout
 
@@ -111,7 +108,7 @@ research_agent/
   config.py      settings from RA_* environment variables
   state.py       the graph state: thread memory and per-turn fields
   tools.py       web_search, wikipedia, doc_search and the ToolRegistry
-  reasoners.py   ClaudeReasoner (Anthropic SDK), OllamaReasoner (local model), HeuristicReasoner (offline)
+  reasoners.py   OllamaReasoner (local model) and HeuristicReasoner (offline)
   nodes.py       planner, researcher, evaluator, responder and the edge routers
   graph.py       StateGraph wiring, SQLite checkpointer, ResearchAgent wrapper
   cli.py         interactive chat with a per-node trace
