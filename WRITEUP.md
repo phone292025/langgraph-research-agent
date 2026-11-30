@@ -44,7 +44,8 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 **Code checks what models get wrong.** The real local model made mistakes no fake server showed. Each fix is a deterministic check with a regression test:
 
 - It returned `action: "answer"` while listing searches, then answered "no information". A plan with searches is now researched unless the question is a recap.
-- It reused citation numbers from earlier answers. Citations may now point at any source the thread retrieved, and numbers matching none are deleted.
+- It planned a web search for "hi". Greetings and thanks now skip the tools and get a fixed reply.
+- It reused citation numbers from earlier answers. Citations may now point at any source the thread retrieved, numbers matching none are deleted, and only cited sources are listed.
 - It skipped the instruction to mention tool outages, so the responder appends that note itself.
 - It listed sources vaguely, so code lists them. That's bookkeeping, not reasoning.
 
@@ -56,7 +57,7 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 
 ## Evaluation
 
-`eval/run_eval.py` scores two components separately with exact checks. Retrieval: does `doc_search` return the expected section in its top 3 (15 cases, plus 3 more when the book is indexed). Conversation: does each turn take the expected route, cover every subject in its plan, cite only sources it retrieved, and fail gracefully (6 turns). Both the heuristic and `qwen3:8b` score 18/18 and 6/6, and two runs on `qwen3:8b` gave the same result.
+`eval/run_eval.py` scores two components separately with exact checks. Retrieval: does `doc_search` return the expected section in its top 3 (15 cases, plus 3 more when the book is indexed). Conversation: does each turn take the expected route, cover every subject in its plan, cite only sources it retrieved, skip research for small talk, and fail gracefully (8 turns). Both the heuristic and `qwen3:8b` score 18/18 and 8/8.
 
 Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show.
 
