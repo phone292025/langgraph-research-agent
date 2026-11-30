@@ -1,0 +1,158 @@
+"""Command-line chat for the research agent.
+
+    python main.py                       # interactive chat on thread "default"
+    python main.py --thread demo         # resume (or start) the thread named "demo"
+    python main.py --thread demo --ask "What is LangGraph?"   # one question, then exit
+
+Inside the chat: /sources, /history, /state, /threads, /thread <name>, /help, /quit
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import textwrap
+
+from .config import load_settings
+from .graph import ResearchAgent
+
+DIM, BOLD, CYAN, YELLOW, RED, GREEN, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m", "\033[0m"
+
+
+def _short(text: str, n: int = 70) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def print_event(node: str, update: dict) -> None:
+    """Show what each node did, so the graph's path is visible during a demo."""
+    tag = f"{CYAN}[{node}]{RESET}"
+    if node == "planner":
+        steps = update.get("plan", [])
+        print(f"{tag} route={BOLD}{update.get('route')}{RESET}  topic='{update.get('topic', '')}'")
+        print(f"{DIM}         {_short(update.get('rationale', ''), 110)}{RESET}")
+        for s in steps:
+            print(f"{DIM}         -> {s['tool']}('{_short(s['query'], 60)}'){RESET}")
+    elif node == "researcher":
+        log = update.get("tool_log", [])
+        latest = max((c.get("round", 1) for c in log), default=1)
+        for call in (c for c in log if c.get("round", 1) == latest):  # only this round's calls
+            prefix = f"fallback for {call['fallback_for']}: " if call.get("fallback_for") else ""
+            if call.get("ok"):
+                print(f"{tag} {GREEN}ok{RESET}   {prefix}{call['tool']}('{_short(call['query'], 50)}') -> {call['results']} results")
+            else:
+                print(f"{tag} {RED}fail{RESET} {prefix}{call['tool']}('{_short(call['query'], 50)}'): {_short(call.get('error', ''), 80)}")
+        print(f"{DIM}         sources this turn: {len(update.get('turn_source_ids', []))}, gaps: {update.get('gaps', [])}{RESET}")
+    elif node == "evaluator":
+        decision = update.get("evaluation")
+        color = YELLOW if decision == "replan" else GREEN
+        print(f"{tag} round {update.get('iteration')} -> {color}{decision}{RESET}")
+    elif node == "responder":
+        print(f"{tag} answer written")
+
+
+def print_answer(state: dict) -> None:
+    print()
+    print(state.get("answer", "(no answer)"))
+    print()
+
+
+def show_sources(state: dict) -> None:
+    sources = state.get("sources", [])
+    if not sources:
+        print("No sources collected in this thread yet.")
+    for s in sources:
+        print(f"[{s['id']}] (turn {s['turn']}, {s['tool']}) {s['title']}\n     {s['url']}")
+
+
+def show_history(state: dict) -> None:
+    msgs = state.get("messages", [])
+    if not msgs:
+        print("This thread has no messages yet.")
+    for m in msgs:
+        who = f"{BOLD}you{RESET}" if m["role"] == "user" else f"{BOLD}agent{RESET}"
+        print(f"{who}: {textwrap.shorten(m['content'], 300)}")
+
+
+def show_state(state: dict) -> None:
+    keys = ["topic", "turn", "route", "iteration", "evaluation", "turn_source_ids", "gaps", "errors"]
+    for k in keys:
+        print(f"{k:16} {state.get(k)}")
+    print(f"{'messages':16} {len(state.get('messages', []))}")
+    print(f"{'sources':16} {len(state.get('sources', []))}")
+
+
+HELP = """Commands:
+  /sources        every source collected in this thread, with citation numbers
+  /history        the conversation stored for this thread
+  /state          the raw graph state fields (topic, iteration, errors, ...)
+  /threads        thread ids saved in the checkpoint database
+  /thread <name>  switch to another thread (new or existing)
+  /quit           exit (state is already saved after every node)"""
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description="LangGraph research assistant")
+    parser.add_argument("--thread", default="default", help="conversation id; reuse it to continue a conversation")
+    parser.add_argument("--ask", help="ask one question and exit")
+    parser.add_argument("--offline", action="store_true", default=None, help="disable web_search and wikipedia")
+    parser.add_argument("--llm", choices=["auto", "claude", "ollama", "heuristic"], help="which reasoner to use")
+    parser.add_argument("--quiet", action="store_true", help="hide the per-node trace")
+    args = parser.parse_args(argv)
+
+    settings = load_settings(offline=args.offline, llm_mode=args.llm)
+    agent = ResearchAgent(settings)
+    thread = args.thread
+    on_event = None if args.quiet else print_event
+
+    print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(agent.registry.names)} | docs: {agent.registry._index.sources_summary}{RESET}")
+    for err in agent.registry.load_errors:
+        print(f"{YELLOW}warning: {err}{RESET}")
+
+    if args.ask:
+        print_answer(agent.ask(thread, args.ask, on_event))
+        return 0
+
+    existing = agent.state(thread)
+    turns = sum(1 for m in existing.get("messages", []) if m["role"] == "user")
+    print(f"thread '{thread}'" + (f" resumed with {turns} earlier turns" if turns else " (new)") + ". Type /help for commands.")
+
+    while True:
+        try:
+            question = input(f"\n{BOLD}you>{RESET} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not question:
+            continue
+        if question.startswith("/"):
+            cmd, _, arg = question.partition(" ")
+            state = agent.state(thread)
+            if cmd in {"/quit", "/exit"}:
+                return 0
+            elif cmd == "/sources":
+                show_sources(state)
+            elif cmd == "/history":
+                show_history(state)
+            elif cmd == "/state":
+                show_state(state)
+            elif cmd == "/threads":
+                print(", ".join(agent.threads()) or "no saved threads")
+            elif cmd == "/thread" and arg.strip():
+                thread = arg.strip()
+                print(f"switched to thread '{thread}'")
+            else:
+                print(HELP)
+            continue
+        try:
+            print_answer(agent.ask(thread, question, on_event))
+        except Exception as exc:  # keep the chat alive even if a turn blows up
+            print(f"{RED}This turn failed: {type(exc).__name__}: {exc}{RESET}")
+            print("The conversation so far is still saved. Try again or rephrase.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

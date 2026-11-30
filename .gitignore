@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/
+# Never commit books or other copyrighted PDFs; point RA_EXTRA_DOCS at them instead.
+*.pdf

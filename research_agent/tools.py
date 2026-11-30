@@ -1,0 +1,423 @@
+"""Research tools and the small registry the researcher node calls them through.
+
+The tool calling mechanism is deliberately plain:
+
+1. The planner returns steps shaped like ``{"tool": "web_search", "query": "..."}``.
+2. The researcher looks the name up in ``ToolRegistry`` and calls ``registry.run(name, query)``.
+3. ``run`` never raises. It returns a ``ToolResult`` with ``ok=False`` and an error
+   message instead, so one broken tool can't crash the graph.
+
+Tools:
+
+* ``web_search``  DuckDuckGo text search through the ``ddgs`` package.
+* ``wikipedia``   Wikipedia search plus intro extracts through the public MediaWiki API.
+* ``doc_search``  BM25 keyword retrieval over the local Markdown files in ``knowledge_base/``.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import requests
+
+from .config import Settings
+
+USER_AGENT = "langgraph-research-assistant/0.1 (educational project)"
+HTTP_TIMEOUT = 10  # seconds
+
+STOPWORDS = frozenset(
+    """a an and are as at be but by can do does for from has have how i if in into is it its
+    me my of on or our so than that the their them then there these they this those to us
+    was we what when where which who why will with you your about also any more most some
+    tell explain describe please give show find research main key"""
+    .split()
+)
+
+
+class ToolError(Exception):
+    """A tool failed in a way the agent should report and recover from."""
+
+
+@dataclass
+class ToolResult:
+    tool: str
+    query: str
+    ok: bool
+    items: list[dict] = field(default_factory=list)  # each: title, url, snippet
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    fn: Callable[[str], list[dict]]
+    needs_network: bool
+
+
+# Suffix rules for a tiny stemmer, checked in order. It maps "evaluate", "evaluated",
+# "evaluating" and "evaluation" to the same stem "evaluat", which is all BM25 needs.
+_SUFFIXES = (
+    ("ational", "at"), ("ations", "at"), ("ation", "at"), ("ating", "at"), ("ated", "at"),
+    ("ates", "at"), ("ate", "at"), ("ings", ""), ("ing", ""), ("ies", "y"), ("ed", ""),
+    ("es", ""), ("s", ""), ("e", ""),
+)
+
+
+def stem(word: str) -> str:
+    for suffix, repl in _SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[: -len(suffix)] + repl
+    return word
+
+
+def tokenize(text: str, stemmed: bool = True) -> list[str]:
+    """Lowercase words minus stopwords. ``stemmed=False`` keeps whole words for building queries."""
+    words = [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in STOPWORDS and len(t) > 1]
+    return [stem(t) for t in words] if stemmed else words
+
+
+def _clean(text: str, limit: int = 600) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= limit else text[: limit - 3].rsplit(" ", 1)[0] + "..."
+
+
+# --------------------------------------------------------------------------- web_search
+
+
+def make_web_search(max_results: int) -> Callable[[str], list[dict]]:
+    def web_search(query: str) -> list[dict]:
+        from ddgs import DDGS  # imported lazily so offline runs don't need it
+
+        try:
+            hits = DDGS(timeout=HTTP_TIMEOUT).text(query, max_results=max_results) or []
+        except Exception as exc:  # ddgs raises its own exception types for timeouts and blocks
+            # "No results found" is an empty answer, not an outage.
+            if "no results" in str(exc).lower():
+                return []
+            raise ToolError(f"web search failed: {type(exc).__name__}: {exc}") from exc
+        # Search snippets often start with a date like "Apr 14, 2026 · ". Drop it.
+        date_prefix = re.compile(r"^\s*[A-Z][a-z]{2} \d{1,2}, \d{4}\s*[·\-]\s*")
+        return [
+            {
+                "title": _clean(h.get("title", ""), limit=120),
+                "url": h.get("href", ""),
+                "snippet": _clean(date_prefix.sub("", h.get("body", ""))),
+            }
+            for h in hits
+            if h.get("href")
+        ]
+
+    return web_search
+
+
+# --------------------------------------------------------------------------- wikipedia
+
+
+def make_wikipedia(max_results: int) -> Callable[[str], list[dict]]:
+    def wikipedia(query: str) -> list[dict]:
+        params = {
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrlimit": max_results,
+            "prop": "extracts|info",
+            "exintro": 1,
+            "explaintext": 1,
+            "exsentences": 5,
+            "inprop": "url",
+            "redirects": 1,
+        }
+        try:
+            resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=HTTP_TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise ToolError(f"wikipedia request failed: {exc}") from exc
+
+        pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+        return [
+            {"title": p.get("title", ""), "url": p.get("fullurl", ""), "snippet": _clean(p.get("extract", ""))}
+            for p in pages
+            if p.get("extract")
+        ]
+
+    return wikipedia
+
+
+# --------------------------------------------------------------------------- doc_search
+
+
+@dataclass
+class _Chunk:
+    title: str
+    url: str
+    text: str
+    tokens: Counter
+    length: int
+
+
+def _best_passage(text: str, q_terms: set[str], window: int = 3) -> str:
+    """Pick the run of ``window`` sentences that mentions the most query terms.
+
+    Book pages are long, so returning the first 600 characters of a page often misses
+    the part that matched. This finds the matching part instead.
+    """
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text)) if s]
+    if len(sentences) <= window:
+        return _clean(text)
+    best_i, best_score = 0, -1
+    for i in range(len(sentences) - window + 1):
+        toks = set(tokenize(" ".join(sentences[i : i + window])))
+        score = len(toks & q_terms)
+        if score > best_score:
+            best_i, best_score = i, score
+    return _clean(" ".join(sentences[best_i : best_i + window]))
+
+
+# PDF outline sections that are front or back matter, not content.
+SKIP_SECTIONS = re.compile(r"^(cover|copyright|table of contents|contents|index|about the author|colophon)$", re.I)
+
+
+def _pdf_title(path: Path) -> str:
+    # Drop download-site tags like "(z-library.sk, 1lib.sk)" from the file name.
+    name = re.sub(r"\s*\([^)]*lib[^)]*\)", "", path.stem, flags=re.I)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+class LocalDocIndex:
+    """BM25 retrieval over local documents.
+
+    * Markdown and text files: each ``##`` heading starts a new chunk.
+    * PDF files: each page is a chunk, labelled with the nearest outline (bookmark)
+      entry so a citation reads like "Book title, p. 212 (Chapter 6. RAG and Agents)".
+    """
+
+    K1 = 1.5
+    B = 0.75
+    PDF_PASSAGE_WORDS = 180
+
+    def __init__(self, kb_dir: str, extra_paths: tuple[str, ...] = ()):
+        self.chunks: list[_Chunk] = []
+        self.load_errors: list[str] = []
+        self._load_dir(Path(kb_dir))
+        for raw in extra_paths:
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                self._load_dir(p)
+            elif p.is_file():
+                self._load_file(p)
+            else:
+                self.load_errors.append(f"extra doc not found: {raw}")
+        self.avg_len = (sum(c.length for c in self.chunks) / len(self.chunks)) if self.chunks else 1.0
+        df: Counter = Counter()
+        for c in self.chunks:
+            df.update(set(c.tokens))
+        n = len(self.chunks)
+        self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
+
+    @property
+    def sources_summary(self) -> str:
+        files = sorted({c.url.split("#")[0] for c in self.chunks})
+        return f"{len(self.chunks)} chunks from {len(files)} files"
+
+    def _add(self, title: str, url: str, text: str) -> None:
+        toks = tokenize(title + " " + text)
+        if toks:
+            self.chunks.append(_Chunk(title=title, url=url, text=text, tokens=Counter(toks), length=len(toks)))
+
+    def _load_dir(self, folder: Path) -> None:
+        if not folder.is_dir():
+            return
+        for path in sorted(folder.iterdir()):
+            if path.suffix.lower() in {".md", ".txt", ".pdf"}:
+                self._load_file(path)
+
+    def _load_file(self, path: Path) -> None:
+        try:
+            if path.suffix.lower() == ".pdf":
+                self._load_pdf(path)
+            else:
+                self._load_markdown(path)
+        except Exception as exc:  # a broken file should not stop the agent from starting
+            self.load_errors.append(f"could not read {path.name}: {type(exc).__name__}: {exc}")
+
+    def _load_markdown(self, path: Path) -> None:
+        text = path.read_text(encoding="utf-8")
+        doc_title = path.stem.replace("_", " ").title()
+        title_match = re.search(r"^# (.+)$", text, flags=re.M)
+        if title_match:
+            doc_title = title_match.group(1).strip()
+        # Split on second-level headings and keep the heading with its body.
+        for section in re.split(r"(?m)^(?=## )", text):
+            section = section.strip()
+            if not section:
+                continue
+            heading_match = re.match(r"## (.+)", section)
+            heading = heading_match.group(1).strip() if heading_match else "Overview"
+            body = re.sub(r"^#+ .*$", "", section, flags=re.M).strip()
+            if body:
+                anchor = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")
+                self._add(f"{doc_title}: {heading}", f"{path.parent.name}/{path.name}#{anchor}", body)
+
+    def _load_pdf(self, path: Path) -> None:
+        import logging
+
+        from pypdf import PdfReader
+
+        logging.getLogger("pypdf").setLevel(logging.ERROR)  # font warnings are noise here
+        reader = PdfReader(str(path))
+        title = _pdf_title(path)
+
+        # Map each page to the outline entry that starts on or before it.
+        starts: list[tuple[int, str]] = []
+
+        def walk(items) -> None:
+            for item in items:
+                if isinstance(item, list):
+                    walk(item)
+                    continue
+                try:
+                    starts.append((reader.get_destination_page_number(item), str(item.title)))
+                except Exception:
+                    pass
+
+        try:
+            walk(reader.outline or [])
+        except Exception:
+            starts = []
+        starts.sort()
+
+        section, j = "", 0
+        for page_no, page in enumerate(reader.pages):
+            while j < len(starts) and starts[j][0] <= page_no:
+                section = starts[j][1]
+                j += 1
+            if SKIP_SECTIONS.search(section):
+                continue  # a contents or index page matches every query but says nothing
+            text = page.extract_text() or ""
+            if len(text.strip()) < 80:  # skip blank and figure-only pages
+                continue
+            label = f"{title}, p. {page_no + 1}" + (f" ({section})" if section else "")
+            url = f"{title}.pdf#page={page_no + 1}"
+            # Split each page into passages about as long as a knowledge-base section,
+            # so BM25's length normalization treats both kinds of document fairly.
+            words = text.split()
+            for start in range(0, len(words), self.PDF_PASSAGE_WORDS):
+                passage = " ".join(words[start : start + self.PDF_PASSAGE_WORDS])
+                if len(passage) >= 80:
+                    self._add(label, url, passage)
+
+    def search(self, query: str, k: int) -> list[dict]:
+        q_terms = set(tokenize(query))
+        if not q_terms or not self.chunks:
+            return []
+        # A chunk must match at least half of the query terms to count as relevant.
+        min_matches = max(1, math.ceil(len(q_terms) / 2))
+        scored = []
+        for c in self.chunks:
+            matched = [t for t in q_terms if t in c.tokens]
+            if len(matched) < min_matches:
+                continue
+            score = 0.0
+            for t in matched:
+                tf = c.tokens[t]
+                denom = tf + self.K1 * (1 - self.B + self.B * c.length / self.avg_len)
+                score += self.idf.get(t, 0.0) * tf * (self.K1 + 1) / denom
+            scored.append((score, c))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        results, seen_urls = [], set()
+        for _, c in scored:
+            if c.url in seen_urls:  # one passage per page or section
+                continue
+            seen_urls.add(c.url)
+            results.append({"title": c.title, "url": c.url, "snippet": _best_passage(c.text, q_terms)})
+            if len(results) == k:
+                break
+        return results
+
+
+# --------------------------------------------------------------------------- registry
+
+# When a tool errors, the researcher tries these instead, in order.
+FALLBACKS: dict[str, list[str]] = {
+    "web_search": ["wikipedia", "doc_search"],
+    "wikipedia": ["web_search", "doc_search"],
+    "doc_search": [],
+}
+
+
+class ToolRegistry:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._index = LocalDocIndex(settings.kb_dir, settings.extra_docs)
+        self.load_errors = self._index.load_errors
+        self.tools: dict[str, Tool] = {}
+        self.register(
+            Tool(
+                name="web_search",
+                description="Search the public web (DuckDuckGo). Best for recent news, products, blog posts and broad questions.",
+                fn=make_web_search(settings.max_results),
+                needs_network=True,
+            )
+        )
+        self.register(
+            Tool(
+                name="wikipedia",
+                description="Look up encyclopedic background on a named concept, person, company or technology. Use short noun-phrase queries.",
+                fn=make_wikipedia(settings.max_results),
+                needs_network=True,
+            )
+        )
+        self.register(
+            Tool(
+                name="doc_search",
+                description=(
+                    "Search local documents: the project knowledge base (LangGraph, agent design patterns, RAG, "
+                    "manufacturing ERP/WMS/MES) plus any files listed in RA_EXTRA_DOCS, such as an AI engineering "
+                    "book. Use keyword queries."
+                ),
+                fn=lambda q: self._index.search(q, settings.max_results),
+                needs_network=False,
+            )
+        )
+
+    def register(self, tool: Tool) -> None:
+        self.tools[tool.name] = tool
+
+    @property
+    def names(self) -> list[str]:
+        return list(self.tools)
+
+    def describe(self) -> str:
+        return "\n".join(f"- {t.name}: {t.description}" for t in self.tools.values())
+
+    def run(self, name: str, query: str) -> ToolResult:
+        """Call a tool by name. Never raises: failures come back as ``ok=False``."""
+        tool = self.tools.get(name)
+        if tool is None:
+            return ToolResult(name, query, ok=False, error=f"unknown tool '{name}'")
+        if not query.strip():
+            return ToolResult(name, query, ok=False, error="empty query")
+        if name in self.settings.fail_tools:
+            return ToolResult(name, query, ok=False, error=f"{name} is unavailable (simulated outage via RA_FAIL_TOOLS)")
+        if tool.needs_network and self.settings.offline:
+            return ToolResult(name, query, ok=False, error=f"{name} needs the network but offline mode is on")
+        try:
+            items = tool.fn(query)
+        except ToolError as exc:
+            return ToolResult(name, query, ok=False, error=str(exc))
+        except Exception as exc:  # last line of defence: report any bug instead of crashing the graph
+            return ToolResult(name, query, ok=False, error=f"unexpected {type(exc).__name__}: {exc}")
+        return ToolResult(name, query, ok=True, items=items)
