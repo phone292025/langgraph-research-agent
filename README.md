@@ -70,10 +70,10 @@ graph TD
     responder --> END([end])
 ```
 
-1. **Planner.** It reads the question, the conversation so far and the sources already found, then either plans a round of tool calls or sends the question straight to the responder. A plan is a list of `{tool, query}` steps.
+1. **Planner.** It reads the question, the conversation so far and the sources already found, then plans a round of tool calls. A plan is a list of `{tool, query}` steps. Only greetings and questions about the conversation itself (a recap, which sources were used) skip research. The first round always includes a local document search, even if the model didn't plan one.
 2. **Researcher.** It runs each step through the tool registry. If a tool fails, it tries the next one in that tool's fallback order. Each new source gets a citation number.
-3. **Evaluator.** It counts the sources this round found. With none, or with fewer than 3 and some searches empty, it sends the question back to the planner. It allows at most 2 rounds.
-4. **Responder.** It writes the answer from the evidence, deletes any citation number that matches no retrieved source, and lists the sources it cites.
+3. **Evaluator.** It counts the sources this turn found that mention the subject, meaning they share at least one word with the topic or question. With none, or with fewer than 3 and some searches empty, it sends the question back to the planner and names the subject as a gap. It allows at most 2 rounds.
+4. **Responder.** It writes the answer from the sources that mention the subject, deletes any citation number that matches no retrieved source, and lists the sources it cites.
 
 The planner and responder call a reasoner, not a model directly. `OllamaReasoner` uses a local model, and its plan is checked against a Pydantic schema. `HeuristicReasoner` uses rules and needs nothing installed. If a model call fails or returns an invalid plan, that step falls back to the heuristic.
 
@@ -174,19 +174,19 @@ Chat commands: `/sources`, `/history`, `/state`, `/threads`, `/thread <name>`, `
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                     # 31 tests
+python -m pytest -q                     # 35 tests
 python -m eval.run_eval                 # retrieval and conversation checks
 python -m eval.run_eval --llm ollama    # the same checks against the local model
 ```
 
-The tests cover routing, persistence across a restart, tool fallbacks, the round limit and the Ollama client. They and the default eval need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
+The tests cover routing, persistence across a restart, tool fallbacks and outages, the round limit, off-topic sources and the Ollama client. They and the default eval need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
 
 The eval in `eval/cases.json` scores two parts separately, so a failure points at the step that caused it:
 
 | Part | What it checks | Offline heuristic | `qwen3:8b` |
 | --- | --- | --- | --- |
 | Retrieval | `doc_search` returns the expected section in its top 3 | 15/15 | 15/15 |
-| Conversation | Each turn takes the expected route, cites only sources it retrieved, skips research for small talk and handles a tool outage | 8/8 | 8/8 |
+| Conversation | Each turn takes the expected route, cites only sources it retrieved and skips research for small talk | 8/8 | 8/8 |
 
 Three more retrieval cases need the book PDF, which isn't in the repo. With the book indexed through `RA_EXTRA_DOCS`, both reasoners score 18/18.
 
@@ -194,7 +194,7 @@ Three more retrieval cases need the book PDF, which isn't in the repo. With the 
 
 - The eval checks behaviour, not answer quality. In one run, the local model cited a source for a claim the source doesn't make, and no check caught it. Catching that needs a faithfulness check, which is the first item in the write-up's improvements.
 - BM25 matches words, not meaning, so `doc_search` misses paraphrases.
-- The evaluator counts sources. It can't tell whether they're relevant.
+- The evaluator's relevance check only looks for a shared word. It rejects a page about LangChain for a LangGraph question, but a page that mentions the subject in passing still counts.
 - Web results are search snippets, not full pages.
 - The SQLite checkpointer suits one user. Concurrent users would need Postgres.
 

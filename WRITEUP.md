@@ -24,7 +24,7 @@ Dotted arrows are conditional edges. The diagram matches `graph.get_graph().draw
 | --- | --- | --- |
 | planner | question, history, topic, known sources, last round's gaps and failed tools | route, plan (list of `{tool, query}`), topic |
 | researcher | plan | new sources (stable citation ids), tool log, errors, gaps |
-| evaluator | sources found this turn, gaps, round number | `replan` or `respond` |
+| evaluator | sources found this turn, topic, gaps, round number | `replan` or `respond`, and the subject as a gap when no source mentions it |
 | responder | question, history, this turn's evidence (or all sources for a recap) | answer with citations, appended to `messages` |
 
 The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields (`plan`, `iteration`, `gaps`, `errors`, `tool_log`) are reset by the input of each new question. Only `messages` uses a reducer (`operator.add`). The researcher returns the full `sources` list, because it has to deduplicate by URL and keep citation numbers stable, and an append-only reducer can't deduplicate.
@@ -33,7 +33,7 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 
 **Plan, execute, check, instead of a ReAct loop.** A ReAct agent picks one tool call at a time, which is flexible but hard to predict and test. Here the planner writes a round's tool calls at once, plain code runs them, and an evaluator decides whether to loop. Each node is testable alone and model calls are bounded (one plan per round plus one answer). The cost: the researcher can't change course mid-round. The evaluator loop recovers some of that.
 
-**A deterministic evaluator.** It counts sources and gaps instead of asking a model "is this enough?", so it is free and testable, but it can't judge relevance.
+**A deterministic evaluator.** It counts sources and gaps instead of asking a model "is this enough?", so it is free and testable. It counts only sources that share a word with the topic or question, which rejects pages about something else entirely, but it can't tell a page that covers the subject from one that mentions it in passing.
 
 **Reasoners behind one interface.** `OllamaReasoner` and `HeuristicReasoner` both implement `plan()` and `answer()`, and the graph doesn't know which one it has. The agent uses a local Ollama model when one is running, and the rule-based heuristic otherwise. The heuristic needs nothing installed, keeps the tests deterministic, and is the fallback whenever a model call fails or returns an invalid plan.
 
@@ -48,6 +48,8 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 - It reused citation numbers from earlier answers. Citations may now point at any source the thread retrieved, numbers matching none are deleted, and only cited sources are listed.
 - It skipped the instruction to mention tool outages, so the responder appends that note itself.
 - It listed sources vaguely, so code lists them. That's bookkeeping, not reasoning.
+- For "What is LangGraph?" it planned only a Wikipedia search. Wikipedia has no LangGraph page, so it returned LangChain, the DOT language and unsolved maths problems, and the evaluator counted 3 sources and moved on. The first round now always searches local documents, the evaluator counts only sources that mention the subject, and the responder leaves the others out.
+- It answered a follow-up ("How do you evaluate it?") from earlier sources that didn't cover it. Only greetings and questions about the conversation now skip research; anything else uses the offline planner's searches if the model planned none.
 
 **Tools return errors as data.** `ToolRegistry.run` never raises. A failed call becomes `ok=False`, the researcher tries the tool's fallbacks (web search, then Wikipedia, then local documents), and the error goes into the state. A flaky API never crashes a turn or loses the saved conversation.
 

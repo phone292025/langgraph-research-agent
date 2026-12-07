@@ -110,9 +110,10 @@ Rules:
   base covers, wikipedia for background on named things, web_search for anything recent or broad.
 - If this is a retry, the user message lists queries that found nothing and tools that failed.
   Rephrase those queries and avoid the failed tools.
-- Choose "answer" only when the known sources clearly cover the question, the question is about
-  the conversation itself (a recap, which sources were used), or the message is small talk such as
-  a greeting or thanks. Small talk never needs tools: return "answer" with no steps."""
+- Choose "answer" only when the question is about the conversation itself (a recap, which sources
+  were used) or the message is small talk such as a greeting or thanks. Every other question needs
+  research, even a follow-up on the same topic. Small talk never needs tools: return "answer" with
+  no steps."""
 
 RESPONDER_SYSTEM = """You are the answering step of a research assistant.
 Write a clear, well-organized answer to the user's latest question using ONLY the numbered

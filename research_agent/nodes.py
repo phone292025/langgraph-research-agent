@@ -14,14 +14,30 @@ import re
 from dataclasses import dataclass
 
 from .config import Settings
-from .reasoners import META_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext, Reasoner
+from .reasoners import META_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext, Reasoner, _keywords
 from .state import ResearchState, Source, ToolCall
-from .tools import FALLBACKS, ToolRegistry
+from .tools import FALLBACKS, ToolRegistry, tokenize
 
 # Stop the evaluator from looping once a turn has at least this many sources.
 ENOUGH_EVIDENCE = 3
 # "Which sources have you used?" and similar: answered by listing, not by a model.
 SOURCE_LIST_PATTERN = re.compile(r"\b(which|what|list|show)\b.*\bsources?\b", re.I)
+
+
+def _subject_terms(topic: str, question: str) -> set[str]:
+    """Stemmed words that a source must contain at least one of to count as on topic."""
+    return set(tokenize(f"{topic} {question}"))
+
+
+def _mentions_subject(source: Source, terms: set[str]) -> bool:
+    """True if the source's title or snippet shares a word with the topic or question.
+
+    It is a cheap relevance check. It rejects pages that share no word at all with the
+    subject, like the LangChain page a search returned for "What is LangGraph?".
+    """
+    if not terms:
+        return True
+    return bool(terms & set(tokenize(f"{source['title']} {source['snippet']}")))
 
 
 def _source_label(source: Source) -> str:
@@ -89,18 +105,41 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if route == "answer" and steps and not META_PATTERN.search(state["question"]):
             route = "research"
             rationale += " (planner said 'answer' but listed searches; researching to be safe)"
+        small_talk = bool(SMALL_TALK_PATTERN.match(state["question"]))
+        about_conversation = bool(META_PATTERN.search(state["question"]) or SOURCE_LIST_PATTERN.search(state["question"]))
+        # A small model also says "answer" for new questions it thinks the earlier sources cover,
+        # then cites those sources for claims they don't make. Only small talk and questions about
+        # the conversation itself skip research. Anything else gets the offline planner's steps.
+        if not steps and not small_talk and not about_conversation and state.get("iteration", 0) == 0:
+            fallback = heuristic.plan(ctx)
+            steps = [{"tool": s.tool, "query": s.query} for s in fallback.steps if s.tool in registry.tools]
+            if steps:
+                route = "research"
+                rationale += " (a new question needs evidence; used the offline planner's searches)"
         if route == "research" and not steps:
             route = "answer"
         # Greetings and thanks never need tools, whatever the model planned.
-        if SMALL_TALK_PATTERN.match(state["question"]):
+        if small_talk:
             route, rationale = "answer", "Small talk, so there is nothing to research."
         if route == "answer":
             steps = []
+        # Always search the local documents on the first round. A model sometimes plans one web
+        # or Wikipedia search, and when that finds nothing relevant the local notes were never tried.
+        topic = decision.topic or state.get("topic", "")
+        if (
+            route == "research"
+            and state.get("iteration", 0) == 0
+            and "doc_search" in registry.tools
+            and not any(s["tool"] == "doc_search" for s in steps)
+        ):
+            query = _keywords(f"{topic} {state['question']}", limit=6) or state["question"]
+            steps.append({"tool": "doc_search", "query": query})
+            rationale += " (added a local document search)"
 
         return {
             "route": route,
             "rationale": rationale,
-            "topic": decision.topic or state.get("topic", ""),
+            "topic": topic,
             "plan": steps,
             "errors": errors,
             "turn": sum(1 for m in state.get("messages", []) if m["role"] == "user"),
@@ -178,11 +217,22 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
     # ------------------------------------------------------------------ evaluator
     def evaluator(state: ResearchState) -> ResearchState:
         iteration = state.get("iteration", 0) + 1
-        found = len(state.get("turn_source_ids", []))
-        gaps = state.get("gaps", [])
+        topic = state.get("topic", "")
+        terms = _subject_terms(topic, state["question"])
+        wanted = set(state.get("turn_source_ids", []))
+        turn_sources = [s for s in state.get("sources", []) if s["id"] in wanted]
+        # Count only sources that mention the subject. A search can return pages about
+        # something else, and counting those let the agent answer from unrelated evidence.
+        found = sum(1 for s in turn_sources if _mentions_subject(s, terms))
+        gaps = list(state.get("gaps", []))
+        if turn_sources and not found:
+            # Tell the next round what is missing: nothing so far is about the subject itself.
+            subject = topic or _keywords(state["question"], limit=4)
+            if subject and subject not in gaps:
+                gaps.append(subject)
         needs_more = found == 0 or (gaps and found < ENOUGH_EVIDENCE)
         decision = "replan" if needs_more and iteration < settings.max_iterations else "respond"
-        return {"iteration": iteration, "evaluation": decision}
+        return {"iteration": iteration, "evaluation": decision, "gaps": gaps}
 
     # ------------------------------------------------------------------ responder
     def responder(state: ResearchState) -> ResearchState:
@@ -194,6 +244,10 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         else:
             wanted = set(state.get("turn_source_ids", []))
             evidence = [s for s in sources if s["id"] in wanted]
+            # Leave out sources that never mention the subject, so the model can't answer from
+            # them. If none mention it, keep them all and let the answer say the evidence is thin.
+            terms = _subject_terms(state.get("topic", ""), state["question"])
+            evidence = [s for s in evidence if _mentions_subject(s, terms)] or evidence
 
         ctx = AnswerContext(
             question=state["question"],

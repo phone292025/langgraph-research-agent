@@ -251,3 +251,78 @@ def test_book_sources_print_title_only():
     web = {"title": "LangGraph docs", "url": "https://example.com/langgraph"}
     assert _source_label(book) == "Some Book, p. 56 (Setting Expectations)"
     assert _source_label(web) == "LangGraph docs - https://example.com/langgraph"
+
+
+# The local model once planned only wikipedia('LangGraph') for "What is LangGraph?". Wikipedia
+# has no LangGraph page, so it returned LangChain, the DOT language and unsolved maths problems.
+# The evaluator counted 3 sources and the model guessed an answer from unrelated pages.
+OFF_TOPIC_PAGES = [
+    {"title": "LangChain", "url": "https://en.wikipedia.org/wiki/LangChain", "snippet": "LangChain is a framework for building applications with large language models."},
+    {"title": "DOT (graph description language)", "url": "https://en.wikipedia.org/wiki/DOT", "snippet": "DOT is a graph description language."},
+    {"title": "List of unsolved problems in mathematics", "url": "https://en.wikipedia.org/wiki/Unsolved", "snippet": "Many mathematical problems have not been solved."},
+]
+
+
+class EvidenceRecorder(ScriptedReasoner):
+    """A scripted reasoner that remembers which sources reached the responder."""
+
+    def answer(self, ctx):
+        self.evidence_titles = [s["title"] for s in ctx.evidence]
+        return super().answer(ctx)
+
+
+def agent_with_off_topic_wikipedia(settings, reasoner):
+    from research_agent.tools import Tool
+
+    online = settings.with_overrides(offline=False)
+    agent = make_agent(online, reasoner=reasoner)
+    agent.registry.tools["wikipedia"] = Tool("wikipedia", "fake", lambda q: list(OFF_TOPIC_PAGES), needs_network=True)
+    agent.registry.tools["web_search"] = Tool("web_search", "fake", lambda q: [], needs_network=True)
+    return agent
+
+
+def test_first_round_always_searches_local_docs_and_ignores_off_topic_pages(settings):
+    wikipedia_only = PlanDecision(
+        action="research", rationale="named concept", topic="LangGraph",
+        steps=[PlanStepModel(tool="wikipedia", query="LangGraph")],
+    )
+    reasoner = EvidenceRecorder([wikipedia_only], [])
+    agent = agent_with_off_topic_wikipedia(settings, reasoner)
+    state = agent.ask("t", "What is LangGraph?")
+
+    assert "doc_search" in [s["tool"] for s in state["plan"]], "round one should always search local docs"
+    assert reasoner.evidence_titles, "the local LangGraph notes should reach the responder"
+    assert not {"LangChain", "List of unsolved problems in mathematics"} & set(reasoner.evidence_titles)
+
+
+def test_sources_that_never_mention_the_subject_trigger_another_round(settings):
+    # doc_search for an unrelated query returns pages that never say "LangGraph".
+    off_topic = PlanDecision(
+        action="research", rationale="test", topic="LangGraph",
+        steps=[PlanStepModel(tool="doc_search", query="manufacturing execution system")],
+    )
+    agent = make_agent(settings, reasoner=ScriptedReasoner([off_topic], []))
+    path = nodes_run(agent, "t", "What is LangGraph?")
+
+    assert path.count("planner") == 2, "no relevant source, so the evaluator should ask for another round"
+    second_round = [c["query"].lower() for c in agent.state("t")["tool_log"] if c["round"] == 2]
+    assert any("langgraph" in q for q in second_round), "the retry should search for the subject itself"
+
+
+def test_follow_up_the_model_wants_to_answer_from_memory_is_researched(settings):
+    # qwen3 answered "How do you evaluate it?" from the first turn's sources, which don't cover it.
+    from_memory = PlanDecision(action="answer", rationale="known sources cover it", topic="RAG", steps=[])
+    agent = make_agent(settings)
+    agent.ask("t", "What is retrieval-augmented generation?")
+    scripted = make_agent(settings, reasoner=ScriptedReasoner([from_memory], []))
+    state = scripted.ask("t", "How do you evaluate it?")
+    assert state["route"] == "research"
+    assert state["plan"], "the offline planner's searches should be used"
+
+
+def test_recap_the_model_answers_from_memory_stays_an_answer(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    from_memory = PlanDecision(action="answer", rationale="recap", topic="LangGraph", steps=[])
+    scripted = make_agent(settings, reasoner=ScriptedReasoner([from_memory], []))
+    assert scripted.ask("t", "Can you summarize what we found so far?")["route"] == "answer"
