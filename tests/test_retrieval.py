@@ -137,3 +137,10 @@ def test_embedder_caches_vectors_on_disk(monkeypatch, tmp_path):
 
 def json_files(folder) -> list[str]:
     return sorted(p.name for p in folder.iterdir() if p.suffix == ".json")
+
+
+def test_a_short_end_of_page_joins_the_passage_before_it():
+    page = " ".join(f"word{i}" for i in range(180)) + " the perihelion of quasar zeta"
+    passages = LocalDocIndex.split_page(page, 180)
+    assert len(passages) == 1
+    assert passages[0].endswith("the perihelion of quasar zeta")

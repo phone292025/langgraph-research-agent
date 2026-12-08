@@ -342,11 +342,22 @@ class LocalDocIndex:
             url = f"{title}.pdf#page={page_no + 1}"
             # Split each page into passages about as long as a knowledge-base section,
             # so BM25's length normalization treats both kinds of document fairly.
-            words = text.split()
-            for start in range(0, len(words), self.PDF_PASSAGE_WORDS):
-                passage = " ".join(words[start : start + self.PDF_PASSAGE_WORDS])
-                if len(passage) >= 80:
-                    self._add(label, url, passage)
+            for passage in self.split_page(text, self.PDF_PASSAGE_WORDS):
+                self._add(label, url, passage)
+
+    @staticmethod
+    def split_page(text: str, size: int) -> list[str]:
+        """Passages of at most ``size`` words. A short leftover joins the passage before it.
+
+        A page of 185 words would otherwise end in a five-word passage too short to keep,
+        and its words would be in no passage at all.
+        """
+        words = text.split()
+        passages = [" ".join(words[i : i + size]) for i in range(0, len(words), size)]
+        if len(passages) > 1 and len(passages[-1]) < 80:
+            last = passages.pop()
+            passages[-1] += " " + last
+        return [p for p in passages if len(p) >= 80]
 
     @property
     def mode(self) -> str:
