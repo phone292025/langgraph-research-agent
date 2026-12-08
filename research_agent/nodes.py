@@ -136,8 +136,11 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             if steps:
                 route = "research"
                 rationale += " (a new question needs evidence; used the offline planner's searches)"
-        if route == "research" and not steps:
+        if route == "research" and not steps and state.get("iteration", 0) == 0:
             route = "answer"
+        # On a retry round with nothing left to try (every tool failed or was skipped), the
+        # route stays "research" with an empty plan. The responder then says the research
+        # found nothing, instead of answering from memory about an earlier topic.
         # Greetings and thanks never need tools, whatever the model planned.
         if small_talk:
             route, rationale = "answer", "Small talk, so there is nothing to research."
@@ -289,11 +292,9 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if route == "answer":
             evidence = sources  # answering from memory: everything this thread has collected
         else:
-            evidence = _turn_evidence(state)
-            # Leave out sources that never mention the subject, so the model can't answer from
-            # them. If none mention it, keep them all and let the answer say the evidence is thin.
+            # Leave out sources that never mention the subject, so no reasoner answers from them.
             terms = _subject_terms(state.get("topic", ""), state["question"])
-            evidence = [s for s in evidence if _mentions_subject(s, terms)] or evidence
+            evidence = [s for s in _turn_evidence(state) if _mentions_subject(s, terms)]
 
         ctx = AnswerContext(
             question=state["question"],
@@ -303,11 +304,12 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             evidence=evidence,
             errors=errors,
         )
-        if route == "answer" and (
-            SMALL_TALK_PATTERN.match(state["question"])
-            or (sources and SOURCE_LIST_PATTERN.search(state["question"]))
+        if (route == "research" and not evidence) or (
+            route == "answer"
+            and (SMALL_TALK_PATTERN.match(state["question"]) or (sources and SOURCE_LIST_PATTERN.search(state["question"])))
         ):
-            # A greeting reply and a list of sources need no model: code answers instantly.
+            # A greeting, a list of sources and "I couldn't find anything" need no model: code
+            # answers instantly, and a model can't fill an empty evidence list from memory.
             text = heuristic.answer(ctx)
             return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
         text, note = _with_fallback(reasoner, heuristic, "answer", ctx)

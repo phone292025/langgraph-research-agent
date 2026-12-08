@@ -410,7 +410,7 @@ class HeuristicReasoner:
                 return SMALL_TALK_REPLY
             return self._answer_from_memory(ctx)
         if not ctx.evidence:
-            msg = f"I couldn't find any sources for \"{ctx.question}\"."
+            msg = f"I couldn't find sources that answer \"{ctx.question}\"."
             if ctx.errors:
                 msg += " Problems during research:\n" + "\n".join(f"- {e}" for e in ctx.errors)
             return msg + "\nTry rephrasing the question or check your network connection."

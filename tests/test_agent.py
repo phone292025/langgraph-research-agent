@@ -402,3 +402,33 @@ def test_a_repeated_source_gives_each_turn_its_own_passage(settings, tmp_path):
     state = agent.ask("t", "When is the violet calibration of the scales?")
     assert "December" in state["answer"]
     assert len(state["sources"]) == 1, "the section keeps one citation number"
+
+
+def test_when_every_tool_fails_the_agent_says_so_instead_of_recapping(settings):
+    from research_agent.tools import Tool
+
+    agent = make_agent(settings)
+    agent.ask("t", "What is a WMS?")
+
+    def down(query):
+        raise RuntimeError("service down")
+
+    for name in list(agent.registry.tools):
+        agent.registry.tools[name] = Tool(name, "down", down, needs_network=False)
+    state = agent.ask("t", "How tall is Mount Fuji?")
+    assert state["route"] == "research"
+    assert "couldn't find" in state["answer"]
+    assert "Recap" not in state["answer"]
+    assert not re.search(r"\[\d+\]", state["answer"])
+
+
+def test_off_topic_results_are_not_cited_after_the_retry(settings):
+    from research_agent.tools import Tool
+
+    lavender = [{"title": "Lavender nursery", "url": "https://example.com/lavender", "snippet": "Our nursery grows lavender and rosemary."}]
+    agent = make_agent(settings)
+    for name in list(agent.registry.tools):
+        agent.registry.tools[name] = Tool(name, "fake", lambda q: list(lavender), needs_network=False)
+    state = agent.ask("t", "Who discovered Neptune?")
+    assert "couldn't find" in state["answer"]
+    assert "[1]" not in state["answer"]
