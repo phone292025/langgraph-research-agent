@@ -131,7 +131,7 @@ def test_auto_mode_picks_ollama_when_running(fake, monkeypatch):
 
 def test_full_turn_with_ollama(fake, tmp_path):
     server = fake([chat_reply(json.dumps(GOOD_PLAN)), chat_reply("LangGraph saves state with checkpointers [1].")])
-    settings = Settings(llm_mode="ollama", offline=True, db_path=str(tmp_path / "cp.sqlite"))
+    settings = Settings(llm_mode="ollama", offline=True, verify="lexical", db_path=str(tmp_path / "cp.sqlite"))
     agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
     assert agent.reasoner_label.startswith("local Ollama")
 
@@ -145,7 +145,7 @@ def test_full_turn_with_ollama(fake, tmp_path):
 
 def test_bad_ollama_plan_falls_back_to_heuristic(fake, tmp_path):
     fake([chat_reply("not json at all"), chat_reply("Answer [1].")])
-    settings = Settings(llm_mode="ollama", offline=True, db_path=str(tmp_path / "cp.sqlite"))
+    settings = Settings(llm_mode="ollama", offline=True, verify="lexical", db_path=str(tmp_path / "cp.sqlite"))
     agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
     state = agent.ask("t", "What is LangGraph?")
     assert any("ollama plan step failed" in e for e in state["errors"])

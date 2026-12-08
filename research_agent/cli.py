@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     on_event = None if args.quiet else print_event
 
     print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(agent.registry.names)} | docs: {agent.registry.docs_summary}{RESET}")
-    print(f"{DIM}doc_search: {agent.registry.retrieval_note} | citation check: {settings.verify}{RESET}")
+    print(f"{DIM}doc_search: {agent.registry.retrieval_note} | citation check: {agent.settings.verify}{RESET}")
     for err in agent.registry.load_errors:
         print(f"{YELLOW}warning: {err}{RESET}")
 

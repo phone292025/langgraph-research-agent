@@ -66,6 +66,11 @@ class ResearchAgent:
         else:
             self.reasoner_label = reasoner.name
         self.reasoner = reasoner
+        if self.settings.verify == "auto":
+            # The model check costs a model call per sentence. Worth it when a model wrote the
+            # answer; the heuristic only copies source sentences, so the free check is enough.
+            resolved = "model" if isinstance(reasoner, OllamaReasoner) else "lexical"
+            self.settings = self.settings.with_overrides(verify=resolved)
         self.checkpointer = checkpointer or open_checkpointer(self.settings.db_path)
         self.graph = build_graph(self.reasoner, self.registry, self.settings, self.checkpointer)
 

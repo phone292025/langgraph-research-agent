@@ -29,9 +29,10 @@ class Settings:
     max_iterations: int = 2
     # Results each tool returns per call.
     max_results: int = 3
-    # How the responder checks that cited sources support each sentence: "lexical" (shared
-    # words, free), "model" (the local model decides each cited sentence) or "off".
-    verify: str = "lexical"
+    # How the responder checks that sources support each sentence: "lexical" (shared words
+    # and numbers, free), "model" (the local model judges each sentence, about twice the
+    # answer time), "off", or "auto": model when the local model writes the answer, else lexical.
+    verify: str = "auto"
     # doc_search ranking: "auto" adds embeddings when the embedding model is pulled,
     # "hybrid" asks for them (falling back to BM25 if Ollama is down), "bm25" never uses them.
     retrieval: str = "auto"

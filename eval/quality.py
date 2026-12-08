@@ -176,7 +176,7 @@ def main() -> int:
             overrides["verify"] = args.verify
         settings = load_settings(**overrides)
         agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
-        print(f"reasoner: {agent.reasoner_label} | verify: {getattr(settings, 'verify', 'off')}")
+        print(f"reasoner: {agent.reasoner_label} | verify: {agent.settings.verify}")
         for i, case in enumerate(cases):
             row = run_case(agent, case, f"quality-{i}")
             if judge:
@@ -189,7 +189,7 @@ def main() -> int:
         agent.checkpointer.conn.close()
 
     summary = summarize(rows, judged=judge is not None)
-    print(f"\nquality cases v{data['version']} | reasoner: {agent.reasoner_label} | verify: {getattr(settings, 'verify', 'off')}")
+    print(f"\nquality cases v{data['version']} | reasoner: {agent.reasoner_label} | verify: {agent.settings.verify}")
     for key, value in summary.items():
         print(f"  {key:18} {value}")
     if judge:
@@ -206,7 +206,7 @@ def main() -> int:
             c["sources"] = [s["url"] for s in c.pop("_sources")]
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = f"quality-{args.llm}-{getattr(settings, 'verify', 'off')}{'-' + args.label if args.label else ''}-{stamp}.json"
+    name = f"quality-{args.llm}-{agent.settings.verify}{'-' + args.label if args.label else ''}-{stamp}.json"
     out = RESULTS_DIR / name
     out.write_text(
         json.dumps(

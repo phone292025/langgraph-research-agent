@@ -222,3 +222,11 @@ def test_judge_sends_a_pinned_request_with_the_claim_as_data(monkeypatch):
     assert body["format"] == SUPPORT_SCHEMA
     assert "<claim>\nSqliteSaver writes a file.\n</claim>" in body["messages"][1]["content"]
 
+
+def test_auto_check_uses_the_model_only_when_a_model_writes_the_answer(settings, monkeypatch):
+    from research_agent.reasoners import OllamaReasoner
+
+    auto = settings.with_overrides(verify="auto")
+    assert ResearchAgent(auto, checkpointer=open_checkpointer(auto.db_path)).settings.verify == "lexical"
+    model = OllamaReasoner("qwen3:8b", "http://localhost:11434")
+    assert ResearchAgent(auto, reasoner=model, checkpointer=open_checkpointer(auto.db_path)).settings.verify == "model"
