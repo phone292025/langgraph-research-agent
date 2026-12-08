@@ -27,7 +27,7 @@ Dotted arrows are conditional edges. The diagram matches `graph.get_graph().draw
 | evaluator | sources found this turn, topic, gaps, round number | `replan` or `respond`, and the subject as a gap when no source mentions it |
 | responder | question, history, this turn's evidence (or all sources for a recap) | answer with citations, appended to `messages` |
 
-The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields (`plan`, `iteration`, `gaps`, `errors`, `tool_log`) are reset by the input of each new question. Only `messages` uses a reducer (`operator.add`). The researcher returns the full `sources` list, because it has to deduplicate by URL and keep citation numbers stable, and an append-only reducer can't deduplicate.
+The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields, such as `plan`, `iteration`, `gaps`, `errors` and `tool_log`, are reset by the input of each new question. Only `messages` uses a reducer (`operator.add`). The researcher returns the full `sources` list, because it has to deduplicate by URL and keep citation numbers stable, and an append-only reducer can't deduplicate.
 
 ## Design decisions and trade-offs
 
@@ -51,7 +51,7 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 - For "What is LangGraph?" it planned only a Wikipedia search. Wikipedia has no LangGraph page, so it returned LangChain, the DOT language and unsolved maths problems, and the evaluator counted 3 sources and moved on. The first round now always searches local documents, the evaluator counts only sources that mention the subject, and the responder leaves the others out.
 - It answered a follow-up ("How do you evaluate it?") from earlier sources that didn't cover it. Only greetings and questions about the conversation now skip research; anything else uses the offline planner's searches if the model planned none.
 
-**Tools return errors as data.** `ToolRegistry.run` never raises. A failed call becomes `ok=False`, the researcher tries the tool's fallbacks (web search, then Wikipedia, then local documents), and the error goes into the state. A flaky API never crashes a turn or loses the saved conversation.
+**Tools return errors as data.** `ToolRegistry.run` never raises. A failed call becomes `ok=False`, the researcher tries the tool's fallbacks in order (a failed web tool tries the other web tool, then local documents), and the error goes into the state. A flaky API never crashes a turn or loses the saved conversation.
 
 **BM25, not embeddings, for local documents.** It needs no model or vector database, indexes a 535-page book in about 3 seconds, and is easy to debug, but misses paraphrases. **SQLite** saves state with no server; Postgres would suit concurrent users.
 

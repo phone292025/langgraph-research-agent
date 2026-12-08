@@ -2,10 +2,12 @@
 
 Two kinds of fields live here:
 
-* Thread memory that grows across turns: ``messages``, ``sources``, ``topic``.
-* Per-turn scratch fields that the CLI resets on every new question:
-  ``question``, ``plan``, ``iteration``, ``turn_source_ids``, ``gaps``,
-  ``errors``, ``tool_log``, ``answer``.
+* Thread memory that grows across turns: ``messages``, ``sources``, ``topic``,
+  and ``turn``, the number of questions asked so far, which the planner sets.
+* Per-turn scratch fields that ``new_turn_input`` resets for every new question:
+  ``question``, ``route``, ``rationale``, ``plan``, ``iteration``,
+  ``turn_source_ids``, ``gaps``, ``errors``, ``tool_log``, ``evaluation``,
+  ``answer``.
 
 Only ``messages`` has a reducer (``operator.add``), so nodes append to it.
 Every other field is overwritten by whatever a node returns.

@@ -31,7 +31,7 @@ class Settings:
     max_results: int = 3
     # SQLite file that stores LangGraph checkpoints (conversation state).
     db_path: str = str(PROJECT_ROOT / "data" / "checkpoints.sqlite")
-    # Folder of Markdown files searched by the doc_search tool.
+    # Folder of documents (.md, .txt, .pdf) searched by the doc_search tool.
     kb_dir: str = str(PROJECT_ROOT / "knowledge_base")
     # Extra files or folders (.md, .txt, .pdf) for doc_search, e.g. a book you own.
     # They are read in place and never copied into the project.

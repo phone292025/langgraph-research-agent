@@ -85,7 +85,7 @@ The tools are:
 | `wikipedia` | the Wikipedia search API | `web_search`, then `doc_search` |
 | `doc_search` | local Markdown and PDF files, ranked with BM25 | nothing, since it runs locally |
 
-The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields (`plan`, `iteration`, `gaps`, `errors`, `tool_log`) start empty for each question. A `SqliteSaver` checkpointer stores the state under a `thread_id` after every node.
+The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields, such as `plan`, `iteration`, `gaps`, `errors` and `tool_log`, start empty for each question. A `SqliteSaver` checkpointer stores the state under a `thread_id` after every node.
 
 ## How it maps to the brief
 
@@ -144,7 +144,7 @@ python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 
 ### Adding your own documents
 
-`doc_search` always reads `knowledge_base/*.md`. Point `RA_EXTRA_DOCS` at more files to search them too. The agent splits PDFs into passages of about 180 words and labels each with its page number and chapter, taken from the PDF's bookmarks, so a citation reads like `Book title, p. 212 (Chapter 6)`. It reads files in place. Don't copy books or other copyrighted PDFs into the repo; `.gitignore` excludes `*.pdf`.
+`doc_search` always reads the Markdown, text and PDF files in `knowledge_base/`. Point `RA_EXTRA_DOCS` at more files to search them too. The agent splits PDFs into passages of about 180 words and labels each with its page number and chapter, taken from the PDF's bookmarks, so a citation reads like `Book title, p. 212 (Chapter 6)`. It reads files in place. Don't copy books or other copyrighted PDFs into the repo; `.gitignore` excludes `*.pdf`.
 
 ## Usage
 

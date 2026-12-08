@@ -11,7 +11,8 @@ Tools:
 
 * ``web_search``  DuckDuckGo text search through the ``ddgs`` package.
 * ``wikipedia``   Wikipedia search plus intro extracts through the public MediaWiki API.
-* ``doc_search``  BM25 keyword retrieval over the local Markdown files in ``knowledge_base/``.
+* ``doc_search``  BM25 keyword retrieval over the Markdown, text and PDF files in
+  ``knowledge_base/`` and any extra paths in ``RA_EXTRA_DOCS``.
 """
 
 from __future__ import annotations
@@ -200,8 +201,10 @@ class LocalDocIndex:
     """BM25 retrieval over local documents.
 
     * Markdown and text files: each ``##`` heading starts a new chunk.
-    * PDF files: each page is a chunk, labelled with the nearest outline (bookmark)
-      entry so a citation reads like "Book title, p. 212 (Chapter 6. RAG and Agents)".
+    * PDF files: each page is split into passages of at most 180 words, labelled
+      with the nearest outline (bookmark) entry so a citation reads like
+      "Book title, p. 212 (Chapter 6. RAG and Agents)". A search returns at most
+      one passage per page.
     """
 
     K1 = 1.5
