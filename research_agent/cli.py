@@ -39,7 +39,7 @@ def print_event(node: str, update: dict) -> None:
         for call in (c for c in log if c.get("round", 1) == latest):  # only this round's calls
             prefix = f"fallback for {call['fallback_for']}: " if call.get("fallback_for") else ""
             if call.get("ok"):
-                print(f"{tag} {GREEN}ok{RESET}   {prefix}{call['tool']}('{_short(call['query'], 50)}') -> {call['results']} results")
+                print(f"{tag} {GREEN}ok{RESET}   {prefix}{call['tool']}('{_short(call['query'], 50)}') -> {call['results']} results {DIM}({call.get('seconds', 0):.1f}s){RESET}")
             else:
                 print(f"{tag} {RED}fail{RESET} {prefix}{call['tool']}('{_short(call['query'], 50)}'): {_short(call.get('error', ''), 80)}")
         print(f"{DIM}         sources this turn: {len(update.get('turn_source_ids', []))}, gaps: {update.get('gaps', [])}{RESET}")

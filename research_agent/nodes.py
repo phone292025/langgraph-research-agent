@@ -11,13 +11,15 @@ over the reasoner and the tool registry so the nodes stay easy to unit test.
 from __future__ import annotations
 
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .config import Settings
 from .grounding import OllamaJudge, check_citations
 from .reasoners import META_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext, Reasoner, _keywords
 from .state import ResearchState, Source, ToolCall
-from .tools import FALLBACKS, ToolRegistry, tokenize
+from .tools import FALLBACKS, ToolRegistry, ToolResult, tokenize
 
 # Stop the evaluator from looping once a turn has at least this many sources.
 ENOUGH_EVIDENCE = 3
@@ -158,38 +160,53 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         gaps: list[str] = []
         turn = state.get("turn", 1)
         round_no = state.get("iteration", 0) + 1
+        plan = state.get("plan", [])
 
-        for step in state.get("plan", []):
-            result = registry.run(step["tool"], step["query"])
-            tool_log.append(
-                {
-                    "tool": result.tool,
-                    "query": result.query,
+        def run_step(step: dict) -> tuple[ToolResult, list[ToolCall], list[str]]:
+            """One plan step: the tool, then its fallbacks in order if it fails."""
+            calls: list[ToolCall] = []
+            failures: list[str] = []
+
+            def call(tool: str, fallback_for: str = "") -> ToolResult:
+                start = time.perf_counter()
+                result = registry.run(tool, step["query"])
+                entry: ToolCall = {
+                    "tool": tool,
+                    "query": step["query"],
                     "ok": result.ok,
                     "results": len(result.items),
                     "error": result.error or "",
                     "round": round_no,
+                    "seconds": round(time.perf_counter() - start, 2),
                 }
-            )
+                if fallback_for:
+                    entry["fallback_for"] = fallback_for
+                calls.append(entry)
+                return result
+
+            result = call(step["tool"])
             # Error case: the tool failed, so try its fallbacks in order.
             if not result.ok:
-                errors.append(f"{result.tool}('{result.query}') failed: {result.error}")
+                failures.append(f"{result.tool}('{result.query}') failed: {result.error}")
                 for alt in FALLBACKS.get(result.tool, []):
-                    alt_result = registry.run(alt, step["query"])
-                    tool_log.append(
-                        {
-                            "tool": alt,
-                            "query": step["query"],
-                            "ok": alt_result.ok,
-                            "results": len(alt_result.items),
-                            "error": alt_result.error or "",
-                            "fallback_for": result.tool,
-                            "round": round_no,
-                        }
-                    )
+                    alt_result = call(alt, fallback_for=result.tool)
                     if alt_result.ok:
                         result = alt_result
                         break
+            return result, calls, failures
+
+        # The steps don't depend on each other, so they run at the same time. A turn takes
+        # as long as its slowest search instead of the sum of all of them. Results are
+        # merged in plan order, so citation numbers don't depend on which search finished first.
+        if len(plan) > 1:
+            with ThreadPoolExecutor(max_workers=len(plan)) as pool:
+                outcomes = list(pool.map(run_step, plan))
+        else:
+            outcomes = [run_step(step) for step in plan]
+
+        for step, (result, calls, failures) in zip(plan, outcomes):
+            tool_log.extend(calls)
+            errors.extend(failures)
             if not result.items:
                 if step["query"] not in gaps:
                     gaps.append(step["query"])

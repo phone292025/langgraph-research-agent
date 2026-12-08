@@ -328,3 +328,34 @@ def test_recap_the_model_answers_from_memory_stays_an_answer(settings):
     from_memory = PlanDecision(action="answer", rationale="recap", topic="LangGraph", steps=[])
     scripted = make_agent(settings, reasoner=ScriptedReasoner([from_memory], []))
     assert scripted.ask("t", "Can you summarize what we found so far?")["route"] == "answer"
+
+
+def test_plan_steps_run_in_parallel_and_keep_plan_order(settings):
+    import time
+
+    from research_agent.tools import Tool
+
+    def slow(name: str, delay: float):
+        def fn(query: str):
+            time.sleep(delay)
+            return [{"title": f"{name} LangGraph page", "url": f"https://{name}.example/langgraph", "snippet": "LangGraph keeps state."}]
+        return fn
+
+    plan = PlanDecision(
+        action="research", rationale="test", topic="LangGraph",
+        steps=[PlanStepModel(tool="wikipedia", query="LangGraph"), PlanStepModel(tool="web_search", query="LangGraph")],
+    )
+    agent = make_agent(settings.with_overrides(offline=False), reasoner=ScriptedReasoner([plan], []))
+    # The first step is the slowest, so it finishes last.
+    agent.registry.tools["wikipedia"] = Tool("wikipedia", "fake", slow("wiki", 0.6), needs_network=True)
+    agent.registry.tools["web_search"] = Tool("web_search", "fake", slow("web", 0.3), needs_network=True)
+    agent.registry.tools["doc_search"] = Tool("doc_search", "fake", slow("docs", 0.3), needs_network=False)
+
+    start = time.perf_counter()
+    state = agent.ask("t", "What is LangGraph?")
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"three searches of 0.6, 0.3 and 0.3 s took {elapsed:.2f} s, so they ran one after another"
+    first_three = [s["url"] for s in sorted(state["sources"], key=lambda s: s["id"])][:3]
+    assert first_three == ["https://wiki.example/langgraph", "https://web.example/langgraph", "https://docs.example/langgraph"]
+    assert all(c["seconds"] >= 0.3 for c in state["tool_log"])

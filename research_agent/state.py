@@ -47,6 +47,7 @@ class ToolCall(TypedDict, total=False):
     error: str
     fallback_for: str  # set when this call replaced a failed tool
     round: int  # which research round of the turn made the call
+    seconds: float  # how long the call took
 
 
 class ResearchState(TypedDict, total=False):
