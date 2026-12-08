@@ -318,20 +318,24 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             errors.append(note)
 
         # Citations may point at any source this thread retrieved, including earlier turns',
-        # because the model sees earlier answers in the history. Numbers that match no
-        # retrieved source are made up, so they are removed from the text.
+        # because the model sees earlier answers in the history.
         valid = {s["id"]: s for s in sources}
         valid.update({s["id"]: s for s in evidence})  # this turn's passages, for the check below
-        text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
-        # A real number can still point at a source that doesn't say what the sentence says.
-        # Move each such citation to a source that does, or remove it.
+        # A citation can point at a source that doesn't say what the sentence says, or at a
+        # number no source has. Move each such citation to a source that does, or remove it.
         checks: list[dict] = []
         if settings.verify in {"lexical", "model"}:
             try:
                 text, checks = check_citations(text, valid, evidence, judge=judge)
             except Exception as exc:  # a judge outage must not lose the answer
                 errors.append(f"citation check skipped ({type(exc).__name__}: {exc})")
+        # Numbers that match no retrieved source are made up. The check above already handled
+        # them; this covers the check being off or failing.
+        text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
         removed = sum(1 for c in checks if c["action"] == "removed")
+        deleted = sum(1 for c in checks if c["action"] == "deleted")
+        if deleted and not text.strip():
+            text = f"I couldn't find sources that support an answer to \"{state['question']}\"."
         # Only sources the answer cites are listed. An answer with no citations gets no list,
         # because listing retrieved-but-unused pages would suggest they support the answer.
         listed = [valid[n] for n in sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})]
@@ -344,6 +348,11 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             text += (
                 f"\n\nNote: {removed} sentence{'s' if removed > 1 else ''} cited a source that doesn't support "
                 f"{'them' if removed > 1 else 'it'}, so I removed those citations. Treat uncited sentences with care."
+            )
+        if deleted:
+            text += (
+                f"\n\nNote: I left out {deleted} sentence{'s' if deleted > 1 else ''} that the sources "
+                f"don't support."
             )
         if listed:
             text += "\n\nSources:\n" + "\n".join(f"[{s['id']}] {_source_label(s)}" for s in listed)

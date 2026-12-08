@@ -45,15 +45,13 @@ def answer_body(answer: str) -> str:
     return answer[: m.start()] if m else answer
 
 
-def split_claims(answer: str) -> list[Claim]:
-    """Every sentence of the answer body that cites at least one source."""
+def split_sentences(answer: str) -> list[Claim]:
+    """Every sentence of the answer body, with the citations it carries (possibly none)."""
     body = normalize_citations(answer_body(answer))
     claims = []
     for line in body.splitlines():
         for sentence in _SENTENCE_END.split(line.strip()):
             ids = [int(n) for n in CITATION.findall(sentence)]
-            if not ids:
-                continue
             text = CITATION.sub("", sentence)
             text = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", text)  # bullet or list marker
             text = re.sub(r"[*_`]+", "", text)  # markdown emphasis
@@ -61,6 +59,32 @@ def split_claims(answer: str) -> list[Claim]:
             if text:
                 claims.append(Claim(text=text, cited=list(dict.fromkeys(ids)), raw=sentence))
     return claims
+
+
+def split_claims(answer: str) -> list[Claim]:
+    """Every sentence of the answer body that cites at least one source."""
+    return [c for c in split_sentences(answer) if c.cited]
+
+
+# "I couldn't find...", "The sources don't say...": telling the user what is missing is not a claim.
+ABSTENTION = re.compile(
+    r"\b(?:couldn't|could not|can't|cannot|don't|do not|doesn't|does not|didn't|did not)\s+"
+    r"(?:find|know|say|cover|mention|contain|include|address|answer|explain|specify|describe)\b"
+    r"|\bno (?:information|sources?|evidence|details?|mention)\b|\bnot (?:covered|mentioned|stated|specified)\b",
+    re.I,
+)
+
+
+def is_assertion(text: str) -> bool:
+    """True for a sentence that states something about the world and so needs a source.
+
+    Abstentions, questions, lead-ins ending in a colon and fragments of under three content
+    words are not assertions.
+    """
+    text = text.strip()
+    if not text or text[-1] in ":?" or ABSTENTION.search(text):
+        return False
+    return len(set(tokenize(text))) >= 3
 
 
 def source_text(source: Source) -> str:
@@ -86,6 +110,45 @@ def lexical_support(claim: str, sources: list[Source]) -> float:
 # hand-labelled claims in eval/judge_cases.json, unsupported ones scored 0.00 to 0.31 and
 # supported ones 0.50 to 1.00, except contradictions that reuse the source's words.
 SUPPORT_THRESHOLD = 0.4
+# Moving a citation says a source the model never chose backs the sentence, so it needs the
+# bar every supported claim in that set cleared. Two shared words out of five is not enough.
+MOVE_THRESHOLD = 0.5
+
+
+# A number standing alone: "25", "1,000", "0.6". Digits inside names such as qwen3 or 8b are
+# part of the name, not a quantity.
+_NUMBER = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*(?!\w)")
+_NUMBER_WORDS = {
+    w: str(i)
+    for i, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen twenty".split()
+    )
+}
+
+
+def _numbers(text: str, words: bool = False) -> set[str]:
+    found = {n.replace(",", "") for n in _NUMBER.findall(CITATION.sub("", text))}
+    if words:
+        found |= {_NUMBER_WORDS[w] for w in re.findall(r"[a-z]+", text.lower()) if w in _NUMBER_WORDS}
+    return found
+
+
+def unsupported_numbers(claim: str, sources: list[Source]) -> set[str]:
+    """Numbers in the claim that no source contains, such as "50" when the source says 25.
+
+    Word overlap can't see that a sentence changed a number, because every other word still
+    matches. Sources may spell small numbers out ("three"); the claim's digits must match.
+    """
+    seen: set[str] = set()
+    for s in sources:
+        seen |= _numbers(source_text(s), words=True)
+    return _numbers(claim) - seen
+
+
+def lexically_supported(claim: str, sources: list[Source], threshold: float = SUPPORT_THRESHOLD) -> bool:
+    """The word-overlap test: enough shared content words and no number the sources lack."""
+    return lexical_support(claim, sources) >= threshold and not unsupported_numbers(claim, sources)
 
 
 def normalize_citations(text: str) -> str:
@@ -114,57 +177,92 @@ def check_citations(
     """Keep each citation only if its source supports the sentence.
 
     Without a ``judge``, a cited source counts as support when it holds at least
-    ``threshold`` of the sentence's content words, and each failing source is dropped.
+    ``threshold`` of the sentence's content words and every number in it. A failing
+    source is dropped. A citation number that matches no source always fails.
+
     With a ``judge``, the judge decides for the sentence's sources together. It keeps
     paraphrases the word count rejects and catches contradictions that reuse the
-    source's words, at one model call per cited sentence.
+    source's words, at one model call per sentence. It also checks sentences that cite
+    nothing against all of ``evidence``.
 
     A sentence whose citations all fail moves to the evidence source with the most of its
-    words, if that source passes the same test. Otherwise its citations are removed, so
-    the answer no longer claims a source backs it. Returns the new text and one record
-    per change.
+    words, if that source passes the same test. Otherwise, without a judge, its citations
+    are removed, so the answer no longer claims a source backs it. With a judge, the
+    sentence itself is deleted, and so is an uncited sentence the judge finds unsupported.
+    Returns the new text and one record per change.
     """
     body = answer_body(answer)
     tail = answer[len(body):]
     body = normalize_citations(body)
     out, checks, cursor = [], [], 0
-    for claim in split_claims(body):
+    for claim in split_sentences(body):
         pos = body.find(claim.raw, cursor)
         if pos < 0:
             continue
-        cited = [i for i in claim.cited if i in sources]
-        scores = {i: round(lexical_support(claim.text, [sources[i]]), 2) for i in cited}
-        reason = ""
-        if judge is None:
-            keep = [i for i in cited if scores[i] >= threshold]
-        else:
-            verdict = judge.supports(claim.text, [sources[i] for i in cited])
-            keep, reason = (cited, "") if verdict.verdict == "supported" else ([], verdict.reason)
-
-        action, new_ids = None, keep
-        if cited and not keep:
-            others = [s for s in evidence if s["id"] not in cited]
-            best = max(others, key=lambda s: lexical_support(claim.text, [s]), default=None)
-            if best is not None and lexical_support(claim.text, [best]) >= threshold and (
-                judge is None or judge.supports(claim.text, [best]).verdict == "supported"
-            ):
-                action, new_ids = "moved", [best["id"]]
-            else:
-                action, new_ids = "removed", []
-        elif len(keep) < len(cited):
-            action = "dropped"
-
         end = pos + len(claim.raw)
+        known = [i for i in claim.cited if i in sources]
+        scores = {i: round(lexical_support(claim.text, [sources[i]]), 2) for i in known}
+        reason, action, new_ids = "", None, known
+
+        if not claim.cited:
+            if judge is not None and evidence and is_assertion(claim.text):
+                verdict = judge.supports(claim.text, evidence)
+                if verdict.verdict != "supported":
+                    action, new_ids, reason = "deleted", [], verdict.reason
+        else:
+            if judge is None:
+                keep = [i for i in known if lexically_supported(claim.text, [sources[i]], threshold)]
+            elif known:
+                verdict = judge.supports(claim.text, [sources[i] for i in known])
+                keep, reason = (known, "") if verdict.verdict == "supported" else ([], verdict.reason)
+            else:
+                keep = []
+            new_ids = keep
+            if not keep:
+                others = [s for s in evidence if s["id"] not in known]
+                best = max(others, key=lambda s: lexical_support(claim.text, [s]), default=None)
+                if best is not None and lexically_supported(claim.text, [best], max(threshold, MOVE_THRESHOLD)) and (
+                    judge is None or judge.supports(claim.text, [best]).verdict == "supported"
+                ):
+                    action, new_ids = "moved", [best["id"]]
+                else:
+                    action, new_ids = ("removed" if judge is None else "deleted"), []
+            elif len(keep) < len(claim.cited):
+                action = "dropped"
+
+        if action == "deleted":
+            # A sentence that filled its line takes the line break with it.
+            line_start = body.rfind("\n", 0, pos) + 1
+            if not body[line_start:pos].strip() and body[end : end + 1] == "\n":
+                end += 1
         if action:
-            out += [body[cursor:pos], _with_citations(claim.raw, new_ids)]
+            out += [body[cursor:pos], "" if action == "deleted" else _with_citations(claim.raw, new_ids)]
             checks.append(
-                {"claim": claim.text, "cited": cited, "kept": new_ids, "action": action, "lexical": scores, "reason": reason}
+                {
+                    "claim": claim.text,
+                    "cited": known,
+                    "invented": [i for i in claim.cited if i not in sources],
+                    "kept": new_ids,
+                    "action": action,
+                    "lexical": scores,
+                    "reason": reason,
+                }
             )
         else:
             out.append(body[cursor:end])
         cursor = end
     out.append(body[cursor:])
-    return "".join(out) + tail, checks
+    text = "".join(out)
+    if any(c["action"] == "deleted" for c in checks):
+        text = _tidy(text)
+    return text + tail, checks
+
+
+def _tidy(text: str) -> str:
+    """Clean up after deleted sentences: empty bullets, doubled spaces, extra blank lines."""
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if not re.fullmatch(r"\s*(?:[-*]|\d+\.)\s*", ln)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 # --------------------------------------------------------------------------- model judge

@@ -52,7 +52,7 @@ def print_event(node: str, update: dict) -> None:
         if not checks:
             print(f"{tag} answer written")
             return
-        counts = {a: sum(1 for c in checks if c["action"] == a) for a in ("moved", "dropped", "removed")}
+        counts = {a: sum(1 for c in checks if c["action"] == a) for a in ("moved", "dropped", "removed", "deleted")}
         summary = ", ".join(f"{n} {a}" for a, n in counts.items() if n)
         print(f"{tag} answer written; citation check: {summary}")
         for c in checks:

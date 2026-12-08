@@ -16,6 +16,7 @@ from research_agent.grounding import (
     check_citations,
     lexical_support,
     split_claims,
+    unsupported_numbers,
 )
 from tests.test_agent import ScriptedReasoner
 from tests.test_ollama import FakeOllama, chat_reply
@@ -86,12 +87,72 @@ class ContradictionJudge:
         return SupportVerdict(reason="test", verdict=verdict)
 
 
-def test_judge_catches_a_contradiction_that_shares_the_sources_words():
+def test_a_changed_number_fails_the_word_overlap_test():
+    # Every word but the number matches the source, which says 25.
     text = "Each run has a recursion limit, 50 by default, that stops runaway loops [2]."
-    assert check_citations(text, SOURCES, list(SOURCES.values()))[1] == [], "lexical alone keeps it"
-    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=ContradictionJudge())
+    assert lexical_support(text, [RECURSION]) >= 0.4
+    assert unsupported_numbers(text, [RECURSION]) == {"50"}
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()))
     assert "[2]" not in new
     assert checks[0]["action"] == "removed"
+
+
+def test_numbers_spelled_out_or_inside_names_are_not_mismatches():
+    three = src(4, "The graph has three nodes and runs on qwen3:8b.")
+    assert unsupported_numbers("The graph has 3 nodes.", [three]) == set()
+    assert unsupported_numbers("It runs on qwen3:8b.", [three]) == set()
+    assert unsupported_numbers("The graph has 4 nodes.", [three]) == {"4"}
+
+
+def test_judge_deletes_a_contradiction_that_shares_the_sources_words():
+    text = "Each run has a recursion limit, 50 by default, that stops runaway loops [2]. The MES records scrap [3]."
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=ContradictionJudge())
+    assert new == "The MES records scrap [3]."
+    assert checks[0]["action"] == "deleted"
+
+
+class WindJudge:
+    """Rejects anything about wind turbines, accepts the rest."""
+
+    def __init__(self):
+        self.claims = []
+
+    def supports(self, claim, sources):
+        self.claims.append(claim)
+        return SupportVerdict(reason="test", verdict="not_supported" if "wind" in claim else "supported")
+
+
+def test_judge_checks_uncited_sentences_and_deletes_unsupported_ones():
+    text = (
+        "Here is what the sources say:\n"
+        "- LangGraph runs exclusively on wind turbines.\n"
+        "- A checkpointer saves state after every node [1].\n"
+        "The sources don't say how fast SqliteSaver is."
+    )
+    judge = WindJudge()
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=judge)
+    assert new == (
+        "Here is what the sources say:\n"
+        "- A checkpointer saves state after every node [1].\n"
+        "The sources don't say how fast SqliteSaver is."
+    )
+    assert [c["action"] for c in checks] == ["deleted"]
+    assert not any("sources say" in c or "don't say" in c for c in judge.claims), "lead-ins and abstentions aren't judged"
+
+
+def test_lexical_mode_leaves_uncited_sentences_alone():
+    text = "LangGraph runs exclusively on wind turbines."
+    assert check_citations(text, SOURCES, list(SOURCES.values())) == (text, [])
+
+
+def test_an_invented_citation_number_fails_like_an_unsupported_one():
+    new, checks = check_citations("LangGraph runs exclusively on wind turbines [999].", SOURCES, list(SOURCES.values()))
+    assert new == "LangGraph runs exclusively on wind turbines."
+    assert checks[0]["action"] == "removed" and checks[0]["invented"] == [999]
+
+    new, checks = check_citations("SqliteSaver writes snapshots to a SQLite file [1][999].", SOURCES, list(SOURCES.values()))
+    assert new == "SqliteSaver writes snapshots to a SQLite file [1]."
+    assert checks[0]["action"] == "dropped"
 
 
 class ParaphraseJudge:
@@ -132,6 +193,12 @@ def test_responder_removes_an_unsupported_citation_and_says_so(settings):
     assert state["citation_checks"][0]["action"] == "removed"
 
 
+def test_responder_flags_a_sentence_whose_citation_was_invented(settings):
+    state = ask_scripted(settings, "LangGraph runs exclusively on wind turbines [999].")
+    assert "[999]" not in state["answer"]
+    assert "removed those citations" in state["answer"]
+
+
 def test_responder_check_can_be_turned_off(settings):
     state = ask_scripted(settings.with_overrides(verify="off"), "LangGraph has a steep learning curve [1].")
     assert "[1]" in state["answer"]
@@ -154,3 +221,4 @@ def test_judge_sends_a_pinned_request_with_the_claim_as_data(monkeypatch):
     assert body["options"]["temperature"] == 0.0
     assert body["format"] == SUPPORT_SCHEMA
     assert "<claim>\nSqliteSaver writes a file.\n</claim>" in body["messages"][1]["content"]
+
