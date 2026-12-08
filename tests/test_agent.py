@@ -5,6 +5,8 @@ Run with:  python -m pytest -q
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from research_agent.config import Settings
@@ -360,3 +362,24 @@ def test_plan_steps_run_in_parallel_and_keep_plan_order(settings):
     first_three = [s["url"] for s in sorted(state["sources"], key=lambda s: s["id"])][:3]
     assert first_three == ["https://wiki.example/langgraph", "https://web.example/langgraph", "https://docs.example/langgraph"]
     assert all(c["seconds"] >= 0.3 for c in state["tool_log"])
+
+
+def test_footnote_marks_in_a_web_snippet_never_become_citations(settings):
+    # A live search returned a snippet with the page's own footnotes, and they were
+    # published as this conversation's citation numbers [2][4].
+    from research_agent.tools import Tool, _clean
+
+    snippet = "Perseverance is a car-sized Mars rover.[2] It landed in Jezero crater in 2021.[3][4] [citation needed]"
+    assert "[" not in _clean(snippet)
+
+    def search(query):
+        # Four results, so the footnote numbers [2] to [4] match real source ids.
+        pages = [("Perseverance (rover)", snippet)] + [(f"Mars rover page {i}", f"Perseverance Mars rover facts, part {i}.") for i in (2, 3, 4)]
+        return [{"title": title, "url": f"https://example.com/{n}", "snippet": _clean(text)} for n, (title, text) in enumerate(pages)]
+
+    agent = make_agent(settings.with_overrides(offline=False))
+    for name in ("web_search", "wikipedia", "doc_search"):
+        agent.registry.tools[name] = Tool(name, "fake", search, needs_network=False)
+    answer = agent.ask("t", "What is the Mars rover Perseverance?")["answer"]
+    first_line = next(line for line in answer.splitlines() if "car-sized" in line)
+    assert re.findall(r"\[(\d+)\]", first_line) == ["1"]

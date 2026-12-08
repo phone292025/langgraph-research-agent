@@ -85,8 +85,14 @@ def tokenize(text: str, stemmed: bool = True) -> list[str]:
     return [stem(t) for t in words] if stemmed else words
 
 
+# Footnote marks a page carries in its own text, like "landed in 2021.[3][4]" or
+# "[citation needed]". Left in, they look like this app's citation numbers.
+FOOTNOTE = re.compile(r"\s*\[(?:\d+|[a-z]|citation needed|note \d+|nb \d+)\]", re.I)
+
+
 def _clean(text: str, limit: int = 600) -> str:
-    text = re.sub(r"\s+", " ", text or "").strip()
+    text = FOOTNOTE.sub("", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
     return text if len(text) <= limit else text[: limit - 3].rsplit(" ", 1)[0] + "..."
 
 
