@@ -256,9 +256,18 @@ class OllamaReasoner:
 
 # =========================================================================== Heuristic
 
+# A question about the conversation itself. "Summarize" alone isn't enough: "Summarize how
+# checkpoints work" is a new question, so summarizing must point back at the conversation.
 META_PATTERN = re.compile(
-    r"\b(summari[sz]e|recap|so far|what (?:sources|did (?:you|we))|which sources|list (?:the |your )?sources|remind me)\b",
+    r"\b(recap|so far|remind me|what (?:sources|did (?:you|we))|which sources|list (?:the |your )?sources"
+    r"|summari[sz]e (?:(?:our|the|this|that|your) (?:conversation|chat|discussion|research|findings|answers?)"
+    r"|what (?:we|you)|everything)"
+    r"|summari[sz]e(?: (?:it|that|this))?\s*[.!?]*\s*$)",
     re.I,
+)
+# "Which sources did you cite in that answer?" asks about the last answer, not the whole thread.
+LAST_ANSWER_PATTERN = re.compile(
+    r"\b(?:that|the last|your last|the previous|your previous|this) (?:answer|reply|response)\b", re.I
 )
 # The whole message is a greeting, thanks or similar, with nothing to research.
 SMALL_TALK_PATTERN = re.compile(
@@ -440,11 +449,20 @@ class HeuristicReasoner:
 
     def _answer_from_memory(self, ctx: AnswerContext) -> str:
         q = ctx.question.lower()
-        if "source" in q:
-            lines = [f"So far in this conversation I've used {len(ctx.evidence)} sources:"]
-            lines += [f"- [{s['id']}] {s['title']} ({s['tool']})" for s in ctx.evidence]
-            return "\n".join(lines)
         past = [m for m in ctx.history if m["role"] == "assistant"]
+        if "source" in q:
+            if past and LAST_ANSWER_PATTERN.search(q):
+                body = past[-1]["content"].split("\n\nSources:")[0]
+                cited = {int(n) for n in re.findall(r"\[(\d+)\]", body)}
+                used = [s for s in ctx.evidence if s["id"] in cited]
+                if not used:
+                    return "My last answer didn't cite any sources."
+                lines = [f"My last answer cited {len(used)} source{'s' if len(used) != 1 else ''}:"]
+            else:
+                used = ctx.evidence
+                lines = [f"So far in this conversation I've used {len(used)} sources:"]
+            lines += [f"- [{s['id']}] {s['title']} ({s['tool']})" for s in used]
+            return "\n".join(lines)
         lines = [f"Recap of our research on {ctx.topic or 'this topic'} ({len(past)} earlier answers):", ""]
         for i, m in enumerate(past, 1):
             body = m["content"].split("\n\nSources:")[0]

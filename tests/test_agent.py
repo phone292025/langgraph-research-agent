@@ -439,3 +439,29 @@ def test_offline_mode_neither_calls_web_tools_nor_reports_an_outage(settings):
     assert {c["tool"] for c in state["tool_log"]} == {"doc_search"}
     assert not any(" failed: " in e for e in state["errors"])
     assert "failed" not in state["answer"]
+
+
+@pytest.mark.parametrize("question", ["Summarize how LangGraph checkpoints work", "Can you summarize LangGraph for me?"])
+def test_summarize_a_topic_is_researched_not_recapped(settings, question):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    assert agent.ask("t", question)["route"] == "research"
+
+
+@pytest.mark.parametrize("question", ["Summarize our conversation", "Can you summarize what we found so far?", "Recap please"])
+def test_summarize_the_conversation_is_a_recap(settings, question):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    assert agent.ask("t", question)["route"] == "answer"
+
+
+def test_sources_of_that_answer_lists_only_what_it_cited(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    last = agent.ask("t", "What is a warehouse management system?")["answer"]
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", last.split("\n\nSources:")[0])}
+    everything = {s["id"] for s in agent.state("t")["sources"]}
+    assert cited and cited < everything, "the test needs earlier sources the last answer didn't cite"
+
+    listing = agent.ask("t", "Which sources did you cite in that answer?")["answer"]
+    assert {int(n) for n in re.findall(r"^- \[(\d+)\]", listing, re.M)} == cited
