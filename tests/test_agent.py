@@ -490,3 +490,48 @@ def test_cli_reports_a_bad_setting_instead_of_crashing(monkeypatch, capsys):
     assert main(["--ask", "hi"]) == 2
     assert "RA_MAX_RESULTS must be a number" in capsys.readouterr().err
 
+
+def test_a_long_research_budget_never_hits_the_graph_step_limit(settings):
+    # Nothing in the knowledge base matches, so every allowed round runs.
+    state = make_agent(settings.with_overrides(max_iterations=12)).ask("t", "zxqv flurble wobnik")
+    assert state["iteration"] == 12
+
+
+class GatedReasoner(HeuristicReasoner):
+    """Signals when its planner starts, then waits until the test lets it go on."""
+
+    def __init__(self, gate=None):
+        import threading
+
+        self.started, self.gate = threading.Event(), gate
+
+    def plan(self, ctx):
+        self.started.set()
+        if self.gate:
+            self.gate.wait(10)
+        return super().plan(ctx)
+
+
+def test_overlapping_turns_on_one_thread_run_one_after_the_other(settings):
+    import threading
+
+    gate = threading.Event()
+    first, second = GatedReasoner(gate), GatedReasoner()
+    # Two agents with their own connections to one database stand in for two CLI windows.
+    agents = [make_agent(settings, first), make_agent(settings, second)]
+    results = {}
+    runs = [
+        threading.Thread(target=lambda: results.setdefault("lg", agents[0].ask("t", "What is LangGraph?"))),
+        threading.Thread(target=lambda: results.setdefault("wms", agents[1].ask("t", "What is a WMS?"))),
+    ]
+    runs[0].start()
+    assert first.started.wait(5)
+    runs[1].start()
+    assert not second.started.wait(0.5), "the second turn must wait for the first"
+    gate.set()
+    for run in runs:
+        run.join(20)
+
+    questions = [m["content"] for m in make_agent(settings).state("t")["messages"] if m["role"] == "user"]
+    assert questions == ["What is LangGraph?", "What is a WMS?"]
+    assert results["wms"]["question"] == "What is a WMS?", "ask() returns its own turn's state"
