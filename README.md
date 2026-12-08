@@ -1,6 +1,6 @@
 # Research assistant agent (LangGraph)
 
-A research agent built with LangGraph. You ask a question. The agent plans which tools to call, gathers evidence from the web, Wikipedia and local documents, checks whether it found enough, and answers with numbered citations. It saves the conversation to SQLite after every step, so a follow-up like "what are its limitations?" knows what "its" means, even after a restart.
+A research agent built with LangGraph. You ask a question. The agent plans which tools to call, runs them at the same time to gather evidence from the web, Wikipedia and local documents, checks whether it found enough, and answers with numbered citations. Before you see the answer, it checks that the sources support each sentence. It saves the conversation to SQLite after every step, so a follow-up like "what are its limitations?" knows what "its" means, even after a restart.
 
 It runs on a local model through Ollama (`qwen3:8b`), or with no model at all on a rule-based fallback. It needs no API key.
 
@@ -71,9 +71,9 @@ graph TD
 ```
 
 1. **Planner.** It reads the question, the conversation so far and the sources already found, then plans a round of tool calls. A plan is a list of `{tool, query}` steps. Only greetings and questions about the conversation itself (a recap, which sources were used) skip research. The first round always includes a local document search, even if the model didn't plan one.
-2. **Researcher.** It runs each step through the tool registry. If a tool fails, it tries the next one in that tool's fallback order. Each new source gets a citation number.
+2. **Researcher.** It runs the round's steps through the tool registry at the same time, so a round takes as long as its slowest search. If a tool fails, it tries the next one in that tool's fallback order. Each new source gets a citation number, in plan order.
 3. **Evaluator.** It counts the sources this turn found that mention the subject, meaning they share at least one word with the topic or question. With none, or with fewer than 3 and some searches empty, it sends the question back to the planner and names the subject as a gap. It allows at most 2 rounds.
-4. **Responder.** It writes the answer from the sources that mention the subject, deletes any citation number that matches no retrieved source, and lists the sources it cites.
+4. **Responder.** It writes the answer from the sources that mention the subject, then checks it sentence by sentence. With the local model writing answers, the same model judges whether the sources support each sentence, cited or not, and sentences no source supports are left out. With the offline reasoner, a cited source must contain at least 40% of the sentence's content words and every number in it. A citation that fails, or a number that matches no source, moves to a source that passes or is removed. The answer says how many sentences or citations it changed, and lists only the sources it cites.
 
 The planner and responder call a reasoner, not a model directly. `OllamaReasoner` uses a local model, and its plan is checked against a Pydantic schema. `HeuristicReasoner` uses rules and needs nothing installed. If a model call fails or returns an invalid plan, that step falls back to the heuristic.
 
@@ -83,7 +83,7 @@ The tools are:
 | --- | --- | --- |
 | `web_search` | DuckDuckGo | `wikipedia`, then `doc_search` |
 | `wikipedia` | the Wikipedia search API | `web_search`, then `doc_search` |
-| `doc_search` | local Markdown and PDF files, ranked with BM25 | nothing, since it runs locally |
+| `doc_search` | local Markdown and PDF files, ranked with BM25 plus embeddings when the embedding model is pulled | nothing, since it runs locally |
 
 The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields, such as `plan`, `iteration`, `gaps`, `errors` and `tool_log`, start empty for each question. A `SqliteSaver` checkpointer stores the state under a `thread_id` after every node.
 
@@ -99,7 +99,7 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 | Conditional edges | After the planner (research or answer) and after the evaluator (another round or answer), in [research_agent/graph.py](research_agent/graph.py) |
 | Tool calling mechanism | The planner emits `{tool, query}` steps, and `ToolRegistry.run` dispatches them by name and returns errors as data |
 | State persistence | Ask a question, quit, and run again with the same `--thread`. `demo.py` also reloads the thread in a new agent object |
-| Graceful error handling | Tool outages fall back to other tools, empty results trigger another round, model errors fall back to the offline reasoner, and a plan step naming an unknown tool is skipped |
+| Graceful error handling | Tool outages fall back to other tools, empty results trigger another round, model errors fall back to the offline reasoner, a plan step naming an unknown tool is skipped, and bad settings stop the CLI with a message naming the setting |
 
 ## Setup
 
@@ -121,12 +121,15 @@ With `RA_LLM=auto`, the default, the agent uses the first reasoner available:
 1. **A local model through Ollama** (`qwen3:8b` by default), when the Ollama app is running and the model is pulled. It's free, and prompts never leave your machine.
 2. **The offline heuristic reasoner.** It plans with rules and answers with the most relevant sentences from the sources, with citations. It needs nothing installed.
 
-The first line of output names the reasoner in use and, if the agent fell back, why.
+The first line of output names the reasoner in use and, if the agent fell back, why. The second names how `doc_search` ranks and which citation check runs.
 
 ```powershell
 ollama pull qwen3:8b
+ollama pull nomic-embed-text   # optional, about 274 MB: doc_search also matches by meaning
 python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 ```
+
+With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embedding similarity, and merges the two rankings with reciprocal rank fusion. The first search embeds every chunk and caches the vectors in `data/embeddings/`; for the 535-page book that took about 4 minutes once. Without the model, `doc_search` uses BM25 alone.
 
 `qwen3:8b` is about 5 GB and fits a GPU with 8 GB of memory. On a laptop RTX 5070, a research turn takes 10 to 21 seconds once the model is loaded. The first call of a session loads the model, which took 79 seconds. On a smaller machine, try `RA_OLLAMA_MODEL=qwen3:4b` or `llama3.2:3b`.
 
@@ -138,8 +141,12 @@ python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 | `RA_EXTRA_DOCS` | unset | Extra `.md`, `.txt` or `.pdf` files or folders for `doc_search`, separated by `;` |
 | `RA_OFFLINE` | off | `1` turns off `web_search` and `wikipedia` |
 | `RA_FAIL_TOOLS` | unset | Comma-separated tool names that fail on purpose, for demos |
-| `RA_MAX_ITERATIONS` | `2` | Research rounds per question |
-| `RA_MAX_RESULTS` | `3` | Results each tool returns per call |
+| `RA_MAX_ITERATIONS` | `2` | Research rounds per question, at least 1 |
+| `RA_MAX_RESULTS` | `3` | Results each tool returns per call, at least 1 |
+| `RA_VERIFY` | `auto` | How answers are checked against sources: `model` (the local model judges each sentence, about three times the answer time), `lexical` (shared words and numbers), `off`, or `auto` (`model` when the local model writes the answer, else `lexical`) |
+| `RA_RETRIEVAL` | `auto` | `doc_search` ranking: `auto` (embeddings when the model is pulled), `hybrid` or `bm25` |
+| `RA_EMBED_MODEL` | `nomic-embed-text` | Ollama embedding model for `doc_search` |
+| `RA_MIN_SIMILARITY` | `0.6` | Embedding matches below this cosine similarity are ignored |
 | `RA_DB_PATH` | `data/checkpoints.sqlite` | Checkpoint database |
 
 ### Adding your own documents
@@ -174,26 +181,42 @@ Chat commands: `/sources`, `/history`, `/state`, `/threads`, `/thread <name>`, `
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                     # 35 tests
-python -m eval.run_eval                 # retrieval and conversation checks
-python -m eval.run_eval --llm ollama    # the same checks against the local model
+python -m pytest -q                              # 91 tests, about 4 seconds
+python -m eval.run_eval                          # behaviour eval: retrieval and conversation
+python -m eval.run_eval --llm ollama             # the same checks against the local model
+python -m eval.quality --llm ollama --verify off # answer-quality eval, judged by the local model
+python -m eval.quality --judge-only              # check the judge against 20 hand labels
 ```
 
-The tests cover routing, persistence across a restart, tool fallbacks and outages, the round limit, off-topic sources and the Ollama client. They and the default eval need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
+The tests cover routing, persistence across a restart, two windows on one thread, tool fallbacks and outages, offline mode, the round limit, off-topic sources, bad settings, the citation check, both evals and the Ollama client. They need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
 
-The eval in `eval/cases.json` scores two parts separately, so a failure points at the step that caused it:
+The behaviour eval in `eval/cases.json` scores retrieval and conversation separately, so a failure points at the step that caused it. Retrieval doesn't depend on the reasoner, so the table compares the two ranking modes:
 
-| Part | What it checks | Offline heuristic | `qwen3:8b` |
+| Part | What it checks | BM25 only | BM25 + embeddings |
 | --- | --- | --- | --- |
-| Retrieval | `doc_search` returns the expected section in its top 3 | 15/15 | 15/15 |
+| Keyword retrieval | `doc_search` returns the expected section in its top 3 | 15/15 | 15/15 |
+| Paraphrase retrieval | The same, for questions that share few words with the section | 6/12 | 12/12 |
+| No match | A question about nothing in the documents returns nothing | 3/3 | 3/3 |
 | Conversation | Each turn takes the expected route, cites only sources it retrieved and skips research for small talk | 8/8 | 8/8 |
 
-Three more retrieval cases need the book PDF, which isn't in the repo. With the book indexed through `RA_EXTRA_DOCS`, both reasoners score 18/18.
+The heuristic and `qwen3:8b` both score 8/8 on conversation. Three more retrieval cases need the book PDF, which isn't in the repo, and run only when `RA_EXTRA_DOCS` indexes it.
+
+The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about things the documents don't cover. The local model then judges every sentence of each answer against the sources it cites, or against everything the turn retrieved if it cites none. An answer is faithful when every sentence passes. Answers that only say "I couldn't find sources" don't count either way. Results without the book, with hybrid retrieval:
+
+| Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
+| --- | --- | --- | --- | --- |
+| Offline heuristic, `lexical` | 111/111 | 111/111 | 40/40 | 2.3 s |
+| `qwen3:8b`, `off` | 146/155 | 124/138 | 26/41 | 12.0 s |
+| `qwen3:8b`, `lexical` | 135/140 | 146/166 | 27/41 | 12.2 s |
+| `qwen3:8b`, `model` (the `auto` default) | 145/145 | 134/134 | 40/40 | 35.2 s |
+
+The same 8B model writes the answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
 
 ## Known limitations
 
-- The eval checks behaviour, not answer quality. In one run, the local model cited a source for a claim the source doesn't make, and no check caught it. Catching that needs a faithfulness check, which is the first item in the write-up's improvements.
-- BM25 matches words, not meaning, so `doc_search` misses paraphrases.
+- The `model` citation check triples answer time, from about 12 to 35 seconds a question. `lexical` is free but catches little in model answers: it changed 33 citations in the quality eval, and the judge agreed with 9 of the changes.
+- The faithfulness numbers come from an 8B judge that also wrote the answers. A larger judge, checked against more human labels, would make them worth more.
+- Without `nomic-embed-text`, `doc_search` uses BM25 alone and finds half the paraphrased questions.
 - The evaluator's relevance check only looks for a shared word. It rejects a page about LangChain for a LangGraph question, but a page that mentions the subject in passing still counts.
 - Web results are search snippets, not full pages.
 - The SQLite checkpointer suits one user. Concurrent users would need Postgres.
@@ -206,11 +229,13 @@ research_agent/
   state.py       the graph state: thread memory and per-turn fields
   tools.py       web_search, wikipedia, doc_search and the ToolRegistry
   reasoners.py   prompts, OllamaReasoner (local model) and HeuristicReasoner (offline)
+  grounding.py   claim splitting, the citation check and the model judge
+  embeddings.py  Ollama embeddings with an on-disk cache, for doc_search
   nodes.py       planner, researcher, evaluator, responder and the edge routers
   graph.py       StateGraph wiring, SQLite checkpointer, ResearchAgent wrapper
   cli.py         interactive chat with a per-node trace
 knowledge_base/  Markdown notes searched by doc_search
-eval/            eval cases and runner
+eval/            behaviour eval (run_eval.py) and answer-quality eval (quality.py)
 tests/           pytest suite
 demo.py          scripted demo
 WRITEUP.md       architecture, design decisions, improvements, one challenge

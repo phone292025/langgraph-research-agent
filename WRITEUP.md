@@ -23,9 +23,9 @@ Dotted arrows are conditional edges. The diagram matches `graph.get_graph().draw
 | Node | Reads | Writes |
 | --- | --- | --- |
 | planner | question, history, topic, known sources, last round's gaps and failed tools | route, plan (list of `{tool, query}`), topic |
-| researcher | plan | new sources (stable citation ids), tool log, errors, gaps |
+| researcher | plan | runs the steps at the same time; new sources (stable citation ids), tool log with timings, errors, gaps |
 | evaluator | sources found this turn, topic, gaps, round number | `replan` or `respond`, and the subject as a gap when no source mentions it |
-| responder | question, history, this turn's evidence (or all sources for a recap) | answer with citations, appended to `messages` |
+| responder | question, history, this turn's evidence (or all sources for a recap) | answer with checked sentences and citations, appended to `messages`; what the check moved, removed or left out |
 
 The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows across turns. Per-turn fields, such as `plan`, `iteration`, `gaps`, `errors` and `tool_log`, are reset by the input of each new question. Only `messages` uses a reducer (`operator.add`). The researcher returns the full `sources` list, because it has to deduplicate by URL and keep citation numbers stable, and an append-only reducer can't deduplicate.
 
@@ -53,27 +53,40 @@ The state has two parts. Thread memory (`messages`, `sources`, `topic`) grows ac
 
 **Tools return errors as data.** `ToolRegistry.run` never raises. A failed call becomes `ok=False`, the researcher tries the tool's fallbacks in order (a failed web tool tries the other web tool, then local documents), and the error goes into the state. A flaky API never crashes a turn or loses the saved conversation.
 
-**BM25, not embeddings, for local documents.** It needs no model or vector database, indexes a 535-page book in about 3 seconds, and is easy to debug, but misses paraphrases. **SQLite** saves state with no server; Postgres would suit concurrent users.
+**BM25 plus embeddings for local documents.** BM25 needs no model, indexes a 535-page book in about 3 seconds and is easy to debug, but misses paraphrases: "keep the chat going after the program is reopened" never found the checkpointer notes. When `nomic-embed-text` is pulled, `doc_search` also ranks chunks by embedding similarity and merges the two rankings with reciprocal rank fusion, which needs no score scaling because BM25 scores and cosines aren't comparable. Vectors live in a JSON cache, not a vector database: at 1,200 chunks a linear scan in plain Python takes well under a second. Embedding matches below a cosine of 0.6 are ignored, so a question about nothing in the documents still finds nothing. Without the embedding model, or if Ollama stops mid-session, `doc_search` falls back to BM25 and says so. **SQLite** saves state with no server. A turn holds a file lock for its thread, so two windows on the same thread take turns instead of overwriting each other's history; many concurrent users would need Postgres.
+
+**Citations are checked before the answer is shown.** The responder splits the answer into sentences and checks each one in one of two ways. The `lexical` check is free and deterministic. A cited source must contain at least 40% of the sentence's content words and every number in it, so "the default recursion limit is 50" fails against a source that says 25. A failing citation moves to an evidence source that shares at least half the words, or is removed, and the answer says how many were removed. The `model` check asks the local model whether the cited sources support each sentence, and checks uncited sentences against everything the turn retrieved. It deletes sentences nothing supports and tells the reader how many it left out. `RA_VERIFY=auto` picks `model` when the local model writes the answer and `lexical` for the heuristic, whose sentences are copied from the sources.
+
+The quality eval shows why the default differs. On `qwen3:8b` answers the `lexical` check changed 33 citations, and the judge agreed with only 9 of the changes. Most of the model's unsupported sentences carry no citation at all, so a citation check can't reach them. Faithful answers went from 26 of 41 with no check to 27 with `lexical` and 40 of 40 with `model`. For "What is the capital of Australia?", which the documents don't cover, the unchecked model answered "Canberra" from its own knowledge; the `model` check deleted the sentence and the agent said it couldn't find sources. The cost is time: 35 seconds a question instead of 12.
+
+**Parallel searches with a thread pool, not `Send`.** A round's searches don't depend on each other, so the researcher runs them in a thread pool and merges results in plan order, which keeps citation numbers stable. LangGraph's `Send` would show each search as its own node in the trace, but every search would then write into shared state through a reducer, and the citation numbering would need a separate merge node. The thread pool gets the same speed-up inside one node.
 
 **Untrusted text.** Web snippets reach the responder prompt and could carry prompt injection. The prompt marks evidence as data inside `<evidence>` tags, and every tool is read-only, so the worst outcome is a misleading answer, not an action.
 
 ## Evaluation
 
-`eval/run_eval.py` scores two components separately with exact checks. Retrieval: does `doc_search` return the expected section in its top 3 (15 cases, plus 3 more when the book is indexed). Conversation: does each turn take the expected route, cover every subject in its plan, cite only sources it retrieved, skip research for small talk, and fail gracefully (8 turns). Both the heuristic and `qwen3:8b` score 15/15 on retrieval (18/18 with the book indexed) and 8/8 on conversation. The book isn't in the repo, so a fresh clone runs the 15 knowledge-base cases.
+There are two evals: one checks behaviour with exact rules, the other judges answer quality with a model.
 
-Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show. Version 3, the current one, adds a turn that says "hi" and checks that the agent replies without researching or citing, after the model planned a web search for a greeting.
+`eval/run_eval.py` scores retrieval and conversation separately, so a failure points at the step that caused it. Retrieval has 15 keyword cases, 12 paraphrased questions that share few words with the section they need, and 3 questions about nothing in the documents, which must return nothing. Conversation runs 8 turns and checks that each takes the expected route, covers every subject in its plan, cites only sources it retrieved, skips research for small talk and fails gracefully. With BM25 alone, retrieval finds 15 of 15 keyword cases but only 6 of 12 paraphrases. With embeddings added it finds all 12, and still returns nothing for the 3 unrelated questions. Both reasoners pass all 8 conversation turns.
 
-These cases check behaviour and catch regressions. They don't measure answer quality, and the local model has a quality problem they miss: asked for LangGraph's limitations, it wrote plausible general claims and cited a source that doesn't make them. Catching that needs a faithfulness judge.
+The eval went through four versions. Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show. Version 3 adds the "hi" turn, after the model planned a web search for a greeting. Version 4 adds the paraphrase and no-match cases, which BM25 alone fails, so the eval now shows what embeddings are for.
+
+`eval/quality.py` asks 44 questions, 4 of them outside the documents, and has the local model judge every sentence of each answer: cited sentences against their sources, uncited ones against everything the turn retrieved. An answer is faithful when every sentence passes; one that only abstains doesn't count. Before trusting the judge, `--judge-only` scores it against 20 hand-labelled claims, and it agrees with all 20. The results are in the citation-check section above: 26 of 41 answers faithful with no check, 40 of 40 with the `model` check. The heuristic scores 40 of 40 because it copies its sentences from the sources.
+
+The number to distrust is the 40 of 40. The same 8B model writes the answers, deletes the sentences it thinks are unsupported, and then judges what is left, so it is partly grading its own work. The 26 of 41 without a check is the more reliable figure, and it says the model adds unsupported sentences to about a third of its answers.
 
 ## What I'd improve with more time
 
-1. **An answer-quality eval**: 50 to 100 real questions, a rubric (faithful, relevant, correctly cited), a pinned AI judge and hand spot checks. The local model's unsupported citation is its first test case.
-2. **Hybrid retrieval**: embeddings next to BM25, merged and reranked.
-3. **A model-based evaluator** that judges relevance and coverage, not counts.
-4. **Parallel tool calls** with LangGraph's `Send`.
-5. **Summarizing old turns** instead of passing the last 8 messages.
-6. **Fetching full pages** for the best web results instead of using snippets.
-7. **Human in the loop** with `interrupt()` to approve or edit the plan.
+Done since the first version: the answer-quality eval, hybrid retrieval, the citation check with numbers and the model judge, parallel searches and a per-thread lock (above).
+
+1. **A different judge.** The judge is the same 8B model that writes and checks the answers, so the `model` row partly measures self-agreement. A larger model from another family, checked against a few hundred human labels instead of 20, would make the faithfulness score worth more.
+2. **A faster model check.** The `model` check judges sentences one call at a time and triples answer time. Judging all sentences in one call, or only the sentences the `lexical` check is unsure about, would cut most of that.
+3. **More eval questions from real use.** 44 questions can show a gap of about 15 points between two versions, not a small one, and I wrote them myself.
+4. **A reranker** after hybrid retrieval, to reorder the top candidates with a cross-encoder.
+5. **A model-based evaluator** that judges relevance and coverage, not counts.
+6. **Summarizing old turns** instead of passing the last 8 messages.
+7. **Fetching full pages** for the best web results instead of using snippets.
+8. **Human in the loop** with `interrupt()` to approve or edit the plan.
 
 ## A challenge and how I solved it
 
