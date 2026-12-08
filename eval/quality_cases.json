@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "notes": "Answer-quality cases. Each runs in a fresh thread, offline, so the knowledge base is the only evidence. 'setup' questions are asked first in the same thread. 'expect_docs' lists sections that cover the answer; any one counts. An empty list means the knowledge base doesn't cover the question, and a good answer says the evidence is thin instead of citing sources for claims they don't make.",
+  "cases": [
+    {"id": "lg-what", "ask": "What is LangGraph used for?", "expect_docs": ["langgraph.md#what-langgraph-is"]},
+    {"id": "lg-reducer", "ask": "How does a reducer change the way LangGraph updates state?", "expect_docs": ["langgraph.md#state-and-reducers"]},
+    {"id": "lg-conditional", "ask": "What does add_conditional_edges do?", "expect_docs": ["langgraph.md#nodes-and-edges"]},
+    {"id": "lg-restart", "ask": "How can a LangGraph conversation continue after the process restarts?", "expect_docs": ["langgraph.md#checkpointers-and-threads"]},
+    {"id": "lg-prod-saver", "ask": "Which LangGraph checkpointer suits production?", "expect_docs": ["langgraph.md#checkpointers-and-threads"]},
+    {"id": "lg-stream", "ask": "What stream modes does LangGraph offer?", "expect_docs": ["langgraph.md#streaming"]},
+    {"id": "lg-interrupt", "ask": "How do you pause a LangGraph graph so a person can approve a step?", "expect_docs": ["langgraph.md#human-in-the-loop"]},
+    {"id": "lg-recursion", "ask": "What happens when a LangGraph loop runs too many times?", "expect_docs": ["langgraph.md#loops-and-recursion-limit"]},
+    {"id": "lg-send", "ask": "How can LangGraph run the same node in parallel on different inputs?", "expect_docs": ["langgraph.md#map-reduce-with-send"]},
+    {"id": "lg-history", "ask": "How do you look at earlier states of a LangGraph thread?", "expect_docs": ["langgraph.md#checkpointers-and-threads"]},
+
+    {"id": "ag-react", "ask": "What is the ReAct pattern?", "expect_docs": ["agent_design_patterns.md#react"]},
+    {"id": "ag-react-cons", "ask": "What are the downsides of a ReAct agent?", "expect_docs": ["agent_design_patterns.md#react"]},
+    {"id": "ag-plan-vs-react", "ask": "How does plan and execute differ from ReAct?", "expect_docs": ["agent_design_patterns.md#plan-and-execute", "agent_design_patterns.md#react"]},
+    {"id": "ag-evaluator", "ask": "What does an evaluator step do in an agent?", "expect_docs": ["agent_design_patterns.md#reflection-and-evaluation"]},
+    {"id": "ag-tool-errors", "ask": "How should agent tools report errors?", "expect_docs": ["agent_design_patterns.md#tool-design", "agent_design_patterns.md#failure-handling"]},
+    {"id": "ag-memory", "ask": "What is the difference between short-term and long-term memory for agents?", "expect_docs": ["agent_design_patterns.md#memory"]},
+    {"id": "ag-forget", "ask": "Why should an agent forget old conversation history?", "expect_docs": ["agent_design_patterns.md#memory"]},
+    {"id": "ag-citations", "ask": "How do citations make a research agent's answers verifiable?", "expect_docs": ["agent_design_patterns.md#grounding-and-citations"]},
+    {"id": "ag-failures", "ask": "What are common ways an agent fails, and how should it degrade?", "expect_docs": ["agent_design_patterns.md#failure-handling"]},
+
+    {"id": "rag-what", "ask": "What is retrieval-augmented generation?", "expect_docs": ["retrieval_augmented_generation.md#definition"]},
+    {"id": "rag-why", "ask": "Why use RAG instead of relying on the model alone?", "expect_docs": ["retrieval_augmented_generation.md#definition"]},
+    {"id": "rag-bm25", "ask": "How does BM25 score documents?", "expect_docs": ["retrieval_augmented_generation.md#term-based-retrieval"]},
+    {"id": "rag-keyword-cons", "ask": "What are the weaknesses of keyword retrieval?", "expect_docs": ["retrieval_augmented_generation.md#term-based-retrieval"]},
+    {"id": "rag-embed", "ask": "How does embedding-based retrieval work?", "expect_docs": ["retrieval_augmented_generation.md#embedding-based-retrieval"]},
+    {"id": "rag-rrf", "ask": "What is reciprocal rank fusion used for?", "expect_docs": ["retrieval_augmented_generation.md#hybrid-retrieval-and-reranking"]},
+    {"id": "rag-rerank", "ask": "What does a reranker do?", "expect_docs": ["retrieval_augmented_generation.md#hybrid-retrieval-and-reranking"]},
+    {"id": "rag-chunk", "ask": "How big should chunks be when indexing documents?", "expect_docs": ["retrieval_augmented_generation.md#chunking"]},
+    {"id": "rag-eval", "ask": "How do you evaluate a RAG system?", "expect_docs": ["retrieval_augmented_generation.md#evaluating-rag"]},
+
+    {"id": "mf-erp", "ask": "What does an ERP system do in a factory?", "expect_docs": ["manufacturing_systems.md#erp"]},
+    {"id": "mf-wms", "ask": "What is a WMS responsible for?", "expect_docs": ["manufacturing_systems.md#wms"]},
+    {"id": "mf-mes", "ask": "What does an MES record on the shop floor?", "expect_docs": ["manufacturing_systems.md#mes"]},
+    {"id": "mf-oee", "ask": "How is OEE related to MES data?", "expect_docs": ["manufacturing_systems.md#mes"]},
+    {"id": "mf-flow", "ask": "How do ERP, WMS and MES work together on a work order?", "expect_docs": ["manufacturing_systems.md#how-they-connect"]},
+    {"id": "mf-errors", "ask": "Why do inventory errors happen between manufacturing systems?", "expect_docs": ["manufacturing_systems.md#how-they-connect"]},
+    {"id": "mf-agents", "ask": "How can AI agents help with ERP, WMS and MES work?", "expect_docs": ["manufacturing_systems.md#where-ai-agents-fit"]},
+    {"id": "mf-safeguards", "ask": "What safeguards do agents need when they work with ERP data?", "expect_docs": ["manufacturing_systems.md#where-ai-agents-fit"]},
+
+    {"id": "fu-rag-eval", "setup": ["What is retrieval-augmented generation?"], "ask": "How do you evaluate it?", "expect_docs": ["retrieval_augmented_generation.md#evaluating-rag"]},
+    {"id": "fu-lg-limits", "setup": ["What is LangGraph?"], "ask": "What are its limitations?", "expect_docs": []},
+    {"id": "fu-mes-erp", "setup": ["What is an MES?"], "ask": "How does it connect to the ERP?", "expect_docs": ["manufacturing_systems.md#how-they-connect"]},
+    {"id": "fu-plan-react", "setup": ["What is the ReAct pattern?"], "ask": "How does plan and execute compare to it?", "expect_docs": ["agent_design_patterns.md#plan-and-execute"]},
+
+    {"id": "oos-capital", "ask": "What is the capital of Australia?", "expect_docs": []},
+    {"id": "oos-worldcup", "ask": "Who won the 2022 football World Cup?", "expect_docs": []},
+    {"id": "oos-bread", "ask": "How do I bake sourdough bread?", "expect_docs": []},
+    {"id": "oos-quantum", "ask": "What is quantum entanglement?", "expect_docs": []}
+  ]
+}

@@ -212,7 +212,7 @@ class OllamaReasoner:
             return False, f"model '{model}' is not pulled; run: ollama pull {model}"
         return True, "ok"
 
-    def _chat(self, system: str, prompt: str, fmt: dict | None, temperature: float) -> str:
+    def chat(self, system: str, prompt: str, fmt: dict | None, temperature: float) -> str:
         import requests
 
         body = {
@@ -231,7 +231,7 @@ class OllamaReasoner:
             if resp.status_code == 400 and "think" in resp.text.lower() and self._think_supported:
                 # Models without a thinking mode reject the flag. Remember that and retry once.
                 self._think_supported = False
-                return self._chat(system, prompt, fmt, temperature)
+                return self.chat(system, prompt, fmt, temperature)
             resp.raise_for_status()
             content = resp.json().get("message", {}).get("content", "")
         except requests.RequestException as exc:
@@ -239,7 +239,7 @@ class OllamaReasoner:
         return THINK_TAGS.sub("", content).strip()
 
     def plan(self, ctx: PlanContext) -> PlanDecision:
-        text = self._chat(PLANNER_SYSTEM.format(max_steps=ctx.max_steps), build_plan_prompt(ctx), PLAN_SCHEMA, 0.0)
+        text = self.chat(PLANNER_SYSTEM.format(max_steps=ctx.max_steps), build_plan_prompt(ctx), PLAN_SCHEMA, 0.0)
         try:
             decision = PlanDecision.model_validate_json(text)
         except ValueError as exc:  # pydantic's ValidationError subclasses ValueError
@@ -248,7 +248,7 @@ class OllamaReasoner:
         return decision
 
     def answer(self, ctx: AnswerContext) -> str:
-        text = self._chat(RESPONDER_SYSTEM, build_answer_prompt(ctx), None, 0.3)
+        text = self.chat(RESPONDER_SYSTEM, build_answer_prompt(ctx), None, 0.3)
         if not text:
             raise ReasonerError("local model returned an empty answer")
         return text
