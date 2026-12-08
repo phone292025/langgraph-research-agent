@@ -16,6 +16,8 @@ It runs in three parts:
    * cited: the answer cites an expected section (exact check)
    * claim support: each cited sentence is supported by the sources it cites (judge)
    * relevant: the answer addresses the question, or says the sources don't cover it (judge)
+   * changes the judge agrees with: for each citation the responder's check moved or
+     removed, the judge says the original source didn't support the sentence
 
 The judge needs Ollama. Without it, only the exact checks run. Every run writes its
 answers, verdicts and settings to data/eval/ so two runs can be compared case by case.
@@ -97,7 +99,8 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
             }
             for c in claims
         ],
-        "citation_checks": state.get("citation_checks", []),
+        "citation_checks": [dict(c) for c in state.get("citation_checks", [])],
+        "_check_sources": by_id,
     }
 
 
@@ -106,6 +109,13 @@ def judge_case(judge: OllamaJudge, row: dict) -> None:
         verdict = judge.supports(claim["text"], claim["_sources"])
         claim["judge"] = verdict.verdict
         claim["reason"] = verdict.reason
+    # A removed citation leaves the supported-claims count, so judge each one against the
+    # sources it originally cited. Otherwise removing everything would look like a gain.
+    for check in row["citation_checks"]:
+        if check["action"] in {"removed", "dropped", "moved"}:
+            dropped = [i for i in check["cited"] if i not in check["kept"]]
+            verdict = judge.supports(check["claim"], [row["_check_sources"][i] for i in dropped])
+            check["dropped_source_supported"] = verdict.verdict == "supported"
     rel = judge.relevant(row["ask"], row["answer"])
     row["relevant"] = rel.verdict == "relevant"
     row["relevance_reason"] = rel.reason
@@ -130,6 +140,10 @@ def summarize(rows: list[dict], judged: bool) -> dict:
         summary["claims_supported"] = rate([c["judge"] == "supported" for c in claims])
         summary["answers_faithful"] = rate([r["faithful"] for r in rows])
         summary["answers_relevant"] = rate([r["relevant"] for r in rows])
+        checks = [c for r in rows for c in r["citation_checks"] if "dropped_source_supported" in c]
+        if checks:
+            summary["citations_changed"] = len(checks)
+            summary["changes_judge_agrees"] = rate([not c["dropped_source_supported"] for c in checks])
     return summary
 
 
@@ -187,6 +201,7 @@ def main() -> int:
                 print(f"  NOT RELEVANT {r['id']}: {r['relevance_reason']}")
 
     for r in rows:
+        r.pop("_check_sources", None)
         for c in r["claims"]:
             c["sources"] = [s["url"] for s in c.pop("_sources")]
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
