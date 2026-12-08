@@ -113,11 +113,16 @@ def check_citations(
 ) -> tuple[str, list[dict]]:
     """Keep each citation only if its source supports the sentence.
 
-    For each cited sentence, a cited source counts as support when it holds at least
-    ``threshold`` of the sentence's content words, and, with a ``judge``, the judge agrees.
-    A sentence whose citations all fail is moved to the evidence source that supports it
-    best, if one passes the same test. Otherwise its citations are removed, so the answer
-    no longer claims a source backs it. Returns the new text and one record per change.
+    Without a ``judge``, a cited source counts as support when it holds at least
+    ``threshold`` of the sentence's content words, and each failing source is dropped.
+    With a ``judge``, the judge decides for the sentence's sources together. It keeps
+    paraphrases the word count rejects and catches contradictions that reuse the
+    source's words, at one model call per cited sentence.
+
+    A sentence whose citations all fail moves to the evidence source with the most of its
+    words, if that source passes the same test. Otherwise its citations are removed, so
+    the answer no longer claims a source backs it. Returns the new text and one record
+    per change.
     """
     body = answer_body(answer)
     tail = answer[len(body):]
@@ -129,15 +134,15 @@ def check_citations(
             continue
         cited = [i for i in claim.cited if i in sources]
         scores = {i: round(lexical_support(claim.text, [sources[i]]), 2) for i in cited}
-        keep = [i for i in cited if scores[i] >= threshold]
         reason = ""
-        if keep and judge is not None:
-            verdict = judge.supports(claim.text, [sources[i] for i in keep])
-            if verdict.verdict != "supported":
-                keep, reason = [], verdict.reason
+        if judge is None:
+            keep = [i for i in cited if scores[i] >= threshold]
+        else:
+            verdict = judge.supports(claim.text, [sources[i] for i in cited])
+            keep, reason = (cited, "") if verdict.verdict == "supported" else ([], verdict.reason)
 
         action, new_ids = None, keep
-        if not keep:
+        if cited and not keep:
             others = [s for s in evidence if s["id"] not in cited]
             best = max(others, key=lambda s: lexical_support(claim.text, [s]), default=None)
             if best is not None and lexical_support(claim.text, [best]) >= threshold and (

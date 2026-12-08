@@ -94,6 +94,22 @@ def test_judge_catches_a_contradiction_that_shares_the_sources_words():
     assert checks[0]["action"] == "removed"
 
 
+class ParaphraseJudge:
+    """Accepts a rewording of the checkpoint source, as the local model did in the eval."""
+
+    def supports(self, claim, sources):
+        ok = "survives" in claim and any(s["id"] == 1 for s in sources)
+        return SupportVerdict(reason="test", verdict="supported" if ok else "not_supported")
+
+
+def test_judge_keeps_a_paraphrase_the_word_count_rejects():
+    text = "Progress survives because each step is stored [1]."
+    assert "[1]" not in check_citations(text, SOURCES, list(SOURCES.values()))[0], "too few shared words"
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=ParaphraseJudge())
+    assert new == text
+    assert checks == []
+
+
 # ----------------------------------------------------------------------- through the graph
 
 
