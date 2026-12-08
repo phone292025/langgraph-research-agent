@@ -1,9 +1,10 @@
-"""Answer-quality eval: are the answers faithful to their citations and on topic?
+"""Answer-quality eval: are the answers faithful to their sources and on topic?
 
     python -m eval.quality                    # answers from the local model, judged by it
     python -m eval.quality --llm heuristic    # score the offline reasoner's answers
     python -m eval.quality --judge-only       # only check the judge against hand labels
     python -m eval.quality --limit 5          # first 5 cases, for a quick look
+    python -m eval.quality --resume data/eval/quality-....partial.jsonl   # finish a stopped run
 
 It runs in three parts:
 
@@ -15,12 +16,18 @@ It runs in three parts:
    * retrieved: an expected section was among the turn's evidence (exact check)
    * cited: the answer cites an expected section (exact check)
    * claim support: each cited sentence is supported by the sources it cites (judge)
+   * uncited claims: each sentence that states something without a citation is checked
+     against all of the turn's evidence (judge). "The sources don't say" is an
+     abstention, not a claim, and is counted separately.
+   * faithful: the answer makes at least one claim and the judge supports all of them.
+     An answer that only abstains is neither faithful nor unfaithful.
    * relevant: the answer addresses the question, or says the sources don't cover it (judge)
    * changes the judge agrees with: for each citation the responder's check moved or
      removed, the judge says the original source didn't support the sentence
 
 The judge needs Ollama. Without it, only the exact checks run. Every run writes its
-answers, verdicts and settings to data/eval/ so two runs can be compared case by case.
+answers, verdicts and settings to data/eval/. Each finished case is saved as it
+completes, so a run stopped by a timeout can be resumed.
 """
 
 from __future__ import annotations
@@ -35,7 +42,8 @@ from pathlib import Path
 
 from research_agent.config import PROJECT_ROOT, load_settings
 from research_agent.graph import ResearchAgent, open_checkpointer
-from research_agent.grounding import OllamaJudge, lexical_support, split_claims
+from research_agent.grounding import ABSTENTION, OllamaJudge, is_assertion, lexical_support, split_sentences
+from research_agent.nodes import _turn_evidence
 from research_agent.reasoners import OllamaReasoner
 
 HERE = Path(__file__).parent
@@ -56,7 +64,6 @@ def check_judge(judge: OllamaJudge) -> dict:
                 "judge": verdict.verdict,
                 "reason": verdict.reason,
                 "agrees": verdict.verdict == case["label"],
-                "lexical": round(lexical_support(case["claim"], [source]), 2),
             }
         )
     agree = sum(r["agrees"] for r in rows)
@@ -75,9 +82,12 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
     state = agent.ask(thread, case["ask"])
     seconds = time.perf_counter() - start
     by_id = {s["id"]: s for s in state.get("sources", [])}
-    evidence_ids = state.get("turn_source_ids", [])
+    # Judge against the passages this turn retrieved, as the responder saw them.
+    evidence = _turn_evidence(state)
+    by_id.update({s["id"]: s for s in evidence})
     answer = state.get("answer", "")
-    claims = split_claims(answer)
+    sentences = split_sentences(answer)
+    claims = [c for c in sentences if c.cited or is_assertion(c.text)]
     cited_ids = sorted({i for c in claims for i in c.cited})
     expect = case["expect_docs"]
     return {
@@ -86,16 +96,18 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
         "route": state.get("route"),
         "seconds": round(seconds, 1),
         "answer": answer,
-        "evidence": [by_id[i]["url"] for i in evidence_ids if i in by_id],
+        "evidence": [s["url"] for s in evidence],
         "cited": [by_id[i]["url"] for i in cited_ids if i in by_id],
-        "retrieved": any(e in by_id[i]["url"] for i in evidence_ids if i in by_id for e in expect) if expect else None,
+        "retrieved": any(e in s["url"] for s in evidence for e in expect) if expect else None,
         "cited_expected": any(e in by_id[i]["url"] for i in cited_ids if i in by_id for e in expect) if expect else None,
+        "abstentions": sum(1 for c in sentences if not c.cited and ABSTENTION.search(c.text)),
         "claims": [
             {
                 "text": c.text,
                 "cited": c.cited,
-                "lexical": round(lexical_support(c.text, [by_id[i] for i in c.cited if i in by_id]), 2),
-                "_sources": [by_id[i] for i in c.cited if i in by_id],
+                "lexical": round(lexical_support(c.text, [by_id[i] for i in c.cited if i in by_id]), 2) if c.cited else None,
+                # An uncited claim is checked against everything the turn retrieved.
+                "_sources": [by_id[i] for i in c.cited if i in by_id] if c.cited else evidence,
             }
             for c in claims
         ],
@@ -112,14 +124,22 @@ def judge_case(judge: OllamaJudge, row: dict) -> None:
     # A removed citation leaves the supported-claims count, so judge each one against the
     # sources it originally cited. Otherwise removing everything would look like a gain.
     for check in row["citation_checks"]:
-        if check["action"] in {"removed", "dropped", "moved"}:
-            dropped = [i for i in check["cited"] if i not in check["kept"]]
-            verdict = judge.supports(check["claim"], [row["_check_sources"][i] for i in dropped])
-            check["dropped_source_supported"] = verdict.verdict == "supported"
+        if check["action"] in {"removed", "dropped", "moved", "deleted"}:
+            dropped = [i for i in check["cited"] if i not in check["kept"] and i in row["_check_sources"]]
+            if dropped:
+                verdict = judge.supports(check["claim"], [row["_check_sources"][i] for i in dropped])
+                check["dropped_source_supported"] = verdict.verdict == "supported"
     rel = judge.relevant(row["ask"], row["answer"])
     row["relevant"] = rel.verdict == "relevant"
     row["relevance_reason"] = rel.reason
-    row["faithful"] = all(c["judge"] == "supported" for c in row["claims"])
+    row["faithful"] = faithful(row)
+
+
+def faithful(row: dict) -> bool | None:
+    """All claims supported, with at least one claim. None for an answer that only abstains."""
+    if not row["claims"]:
+        return None if row["abstentions"] else False
+    return all(c["judge"] == "supported" for c in row["claims"])
 
 
 def rate(values: list) -> str:
@@ -128,16 +148,20 @@ def rate(values: list) -> str:
 
 
 def summarize(rows: list[dict], judged: bool) -> dict:
-    claims = [c for r in rows for c in r["claims"]]
+    cited = [c for r in rows for c in r["claims"] if c["cited"]]
+    uncited = [c for r in rows for c in r["claims"] if not c["cited"]]
     summary = {
         "cases": len(rows),
         "retrieved": rate([r["retrieved"] for r in rows]),
         "cited_expected": rate([r["cited_expected"] for r in rows]),
-        "claims": len(claims),
+        "claims": len(cited),
+        "uncited_claims": len(uncited),
+        "only_abstained": sum(1 for r in rows if not r["claims"] and r["abstentions"]),
         "mean_seconds": round(sum(r["seconds"] for r in rows) / max(len(rows), 1), 1),
     }
     if judged:
-        summary["claims_supported"] = rate([c["judge"] == "supported" for c in claims])
+        summary["claims_supported"] = rate([c["judge"] == "supported" for c in cited])
+        summary["uncited_supported"] = rate([c["judge"] == "supported" for c in uncited])
         summary["answers_faithful"] = rate([r["faithful"] for r in rows])
         summary["answers_relevant"] = rate([r["relevant"] for r in rows])
         checks = [c for r in rows for c in r["citation_checks"] if "dropped_source_supported" in c]
@@ -147,76 +171,117 @@ def summarize(rows: list[dict], judged: bool) -> dict:
     return summary
 
 
-def main() -> int:
+def finish_row(row: dict) -> dict:
+    """Swap the full source dicts the judge needed for their URLs, so the row is saveable."""
+    row.pop("_check_sources", None)
+    for c in row["claims"]:
+        c["sources"] = [s["url"] for s in c.pop("_sources")]
+    return row
+
+
+def load_partial(path: Path) -> tuple[dict, list[dict]]:
+    lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    return lines[0], lines[1:]
+
+
+def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="ollama", choices=["ollama", "heuristic"])
-    ap.add_argument("--verify", default=None, help="responder citation check: off, lexical or model")
+    ap.add_argument("--verify", default=None, help="responder citation check: auto, off, lexical or model")
     ap.add_argument("--judge-only", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--label", default="", help="added to the results file name")
-    args = ap.parse_args()
+    ap.add_argument("--resume", type=Path, help="a .partial.jsonl file from a stopped run")
+    args = ap.parse_args(argv)
+
+    header, rows = load_partial(args.resume) if args.resume else ({}, [])
+    if header:  # a resumed run keeps the settings it started with
+        args.llm, args.verify, args.label, args.limit = header["llm"], header["verify_arg"], header["label"], header["limit"]
 
     base = load_settings()
     ok, reason = OllamaReasoner.available(base.ollama_model, base.ollama_url)
     judge = OllamaJudge(base.ollama_model, base.ollama_url) if ok else None
     print(f"judge: {judge.version if judge else 'none (' + reason + ')'}")
+    if args.judge_only and judge is None:
+        print("--judge-only needs the judge, and it isn't available.")
+        return 1
 
-    judge_report = check_judge(judge) if judge else None
+    judge_report = header.get("judge_check") if header else (check_judge(judge) if judge else None)
     if args.judge_only:
         return 0
 
     data = json.loads(QUALITY_CASES.read_text(encoding="utf-8"))
     cases = data["cases"][: args.limit or None]
-    rows = []
+    done = {r["id"] for r in rows}
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         overrides = {"offline": True, "llm_mode": args.llm, "db_path": str(Path(tmp) / "quality.sqlite")}
         if args.verify:
             overrides["verify"] = args.verify
         settings = load_settings(**overrides)
         agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
-        print(f"reasoner: {agent.reasoner_label} | verify: {agent.settings.verify}")
-        for i, case in enumerate(cases):
-            row = run_case(agent, case, f"quality-{i}")
-            if judge:
-                judge_case(judge, row)
-            flag = ""
-            if judge:
-                flag = "ok" if row["faithful"] and row["relevant"] else "FAIL"
-            print(f"  [{i + 1:2}/{len(cases)}] {flag:4} {row['id']:16} claims={len(row['claims'])} {row['seconds']}s")
-            rows.append(row)
-        agent.checkpointer.conn.close()
+        verify = agent.settings.verify
+        print(f"reasoner: {agent.reasoner_label} | verify: {verify}")
+        if args.resume:
+            partial = args.resume
+            print(f"resuming: {len(done)} of {len(cases)} cases already done")
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            partial = RESULTS_DIR / f"quality-{args.llm}-{verify}{'-' + args.label if args.label else ''}-{stamp}.partial.jsonl"
+            header = {
+                "llm": args.llm,
+                "verify_arg": args.verify,
+                "label": args.label,
+                "limit": args.limit,
+                "judge_check": judge_report and {k: judge_report[k] for k in ("agree", "total")},
+            }
+            partial.write_text(json.dumps(header) + "\n", encoding="utf-8")
+        try:
+            for i, case in enumerate(cases):
+                if case["id"] in done:
+                    continue
+                row = run_case(agent, case, f"quality-{i}")
+                if judge:
+                    judge_case(judge, row)
+                flag = ""
+                if judge:
+                    flag = {True: "ok", False: "FAIL", None: "abst"}[row["faithful"] if row["relevant"] else False]
+                print(f"  [{i + 1:2}/{len(cases)}] {flag:4} {row['id']:16} claims={len(row['claims'])} {row['seconds']}s")
+                rows.append(finish_row(row))
+                with partial.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row) + "\n")
+        except BaseException:
+            print(f"\nstopped; {len(rows)} finished cases are saved. Resume with: python -m eval.quality --resume {partial}")
+            raise
+        finally:
+            # On Windows an open SQLite file can't be deleted with the temporary folder.
+            agent.checkpointer.conn.close()
 
     summary = summarize(rows, judged=judge is not None)
-    print(f"\nquality cases v{data['version']} | reasoner: {agent.reasoner_label} | verify: {agent.settings.verify}")
+    print(f"\nquality cases v{data['version']} | reasoner: {agent.reasoner_label} | verify: {verify}")
     for key, value in summary.items():
         print(f"  {key:18} {value}")
     if judge:
         for r in rows:
             for c in r["claims"]:
                 if c["judge"] != "supported":
-                    print(f"  UNSUPPORTED {r['id']}: {c['text']}  (cites {c['cited']}, lexical {c['lexical']})")
+                    where = f"cites {c['cited']}, lexical {c['lexical']}" if c["cited"] else "uncited"
+                    print(f"  UNSUPPORTED {r['id']}: {c['text']}  ({where})")
             if not r["relevant"]:
                 print(f"  NOT RELEVANT {r['id']}: {r['relevance_reason']}")
 
-    for r in rows:
-        r.pop("_check_sources", None)
-        for c in r["claims"]:
-            c["sources"] = [s["url"] for s in c.pop("_sources")]
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = f"quality-{args.llm}-{agent.settings.verify}{'-' + args.label if args.label else ''}-{stamp}.json"
-    out = RESULTS_DIR / name
+    out = Path(str(partial).replace(".partial.jsonl", ".json"))
     out.write_text(
         json.dumps(
             {
                 "cases_version": data["version"],
                 "reasoner": agent.reasoner_label,
                 "model": settings.ollama_model if args.llm == "ollama" else None,
-                "verify": getattr(settings, "verify", "off"),
+                "verify": verify,
                 "judge": judge.version if judge else None,
-                "judge_check": judge_report and {k: judge_report[k] for k in ("agree", "total")},
+                "judge_check": header.get("judge_check"),
                 "summary": summary,
                 "rows": rows,
             },
@@ -224,6 +289,7 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
+    partial.unlink()
     print(f"\nresults: {out}")
     return 0
 

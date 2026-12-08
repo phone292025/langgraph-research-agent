@@ -40,13 +40,16 @@ def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) ->
         kind = "none" if case.get("expect_none") else case.get("kind", "keyword")
         result = registry.run("doc_search", case["query"])
         urls = [item["url"] for item in result.items]
-        ok = not urls if case.get("expect_none") else any(case["expect_doc"] in u for u in urls)
+        # A search that failed found nothing too, but that is an error, not a correct "no match".
+        found = not urls if case.get("expect_none") else any(case["expect_doc"] in u for u in urls)
+        ok = result.ok and found
         score = scores.setdefault(kind, [0, 0])
         score[0] += ok
         score[1] += 1
         if not ok:
             wanted = "nothing" if case.get("expect_none") else case["expect_doc"]
-            failures.append(f"retrieval '{case['query']}': wanted {wanted}, got {urls}")
+            got = urls if result.ok else f"an error ({result.error})"
+            failures.append(f"retrieval '{case['query']}': wanted {wanted}, got {got}")
     return scores, failures
 
 

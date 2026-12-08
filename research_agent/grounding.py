@@ -29,7 +29,9 @@ CITATION = re.compile(r"\[(\d+)\]")
 # splitting on sentence ends keeps the citation with the sentence it belongs to.
 _CITE_AFTER_STOP = re.compile(r"([.!?])((?:\s*\[\d+\])+)")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(*`_-])")
-_TRAILER = re.compile(r"\n\n(?:Sources:|Note: some )", re.S)
+# Where the text the responder or the heuristic appends starts: the source list, the notes
+# about failed tools and changed citations, and the heuristic's offline-mode line.
+_TRAILER = re.compile(r"\n\n(?:Sources:|Note: (?:some |\d+ sentences? cited|I left out)|\(Offline heuristic mode)", re.S)
 
 
 @dataclass

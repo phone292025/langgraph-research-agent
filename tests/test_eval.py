@@ -1,0 +1,98 @@
+"""The eval scripts' own scoring, checked offline with scripted answers and a fake judge."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from eval import quality
+from eval.run_eval import eval_retrieval
+from research_agent.config import Settings
+from research_agent.graph import ResearchAgent, open_checkpointer
+from research_agent.grounding import SupportVerdict, RelevanceVerdict
+from research_agent.tools import ToolRegistry
+from tests.test_agent import ScriptedReasoner
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    return Settings(llm_mode="heuristic", offline=True, retrieval="bm25", verify="off", db_path=str(tmp_path / "cp.sqlite"))
+
+
+class KeywordJudge:
+    """Rejects claims about wind turbines; everything else is supported and relevant."""
+
+    version = "test"
+
+    def supports(self, claim, sources):
+        return SupportVerdict(reason="test", verdict="not_supported" if "wind" in claim else "supported")
+
+    def relevant(self, question, answer):
+        return RelevanceVerdict(reason="test", verdict="relevant")
+
+
+def scored(settings: Settings, answer: str) -> dict:
+    agent = ResearchAgent(settings, reasoner=ScriptedReasoner([], [answer]), checkpointer=open_checkpointer(settings.db_path))
+    row = quality.run_case(agent, {"id": "x", "ask": "What is LangGraph?", "expect_docs": ["langgraph.md"]}, "t")
+    quality.judge_case(KeywordJudge(), row)
+    return row
+
+
+def test_an_uncited_false_sentence_makes_the_answer_unfaithful(settings):
+    # The responder strips the invented [999]; the sentence must still be scored.
+    row = scored(settings, "LangGraph runs exclusively on wind turbines [999].")
+    assert [c["text"] for c in row["claims"]] == ["LangGraph runs exclusively on wind turbines."]
+    assert row["faithful"] is False
+
+
+def test_an_answer_that_only_abstains_is_not_counted_as_faithful(settings):
+    row = scored(settings, "The sources don't say how LangGraph is licensed.")
+    assert row["claims"] == [] and row["abstentions"] == 1
+    assert row["faithful"] is None
+
+
+def test_responder_notes_are_not_scored_as_claims(settings):
+    row = scored(settings, "A checkpointer saves state after every node [1].")
+    assert len(row["claims"]) == 1 and row["faithful"] is True
+
+
+def test_a_failed_search_never_passes_a_no_match_case(tmp_path):
+    broken = Settings(offline=True, retrieval="bm25", fail_tools=("doc_search",), db_path=str(tmp_path / "cp.sqlite"))
+    scores, failures = eval_retrieval([{"query": "sourdough starter", "expect_none": True}], ToolRegistry(broken), False)
+    assert scores["none"] == [0, 1]
+    assert "error" in failures[0]
+
+
+def test_judge_only_fails_without_a_judge(monkeypatch):
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "test: no server")))
+    assert quality.main(["--judge-only"]) == 1
+
+
+def test_a_stopped_run_saves_finished_cases_and_resumes(monkeypatch, tmp_path):
+    # main() reads RA_* settings; keep this machine's .env (an extra PDF, embeddings) out of it.
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "test: no server")))
+    real_run_case = quality.run_case
+    calls = []
+
+    def flaky(agent, case, thread):
+        calls.append(case["id"])
+        if len(calls) == 2:
+            raise TimeoutError("judge timed out")
+        return real_run_case(agent, case, thread)
+
+    monkeypatch.setattr(quality, "run_case", flaky)
+    with pytest.raises(TimeoutError):
+        quality.main(["--llm", "heuristic", "--limit", "3"])
+    [partial] = tmp_path.glob("*.partial.jsonl")
+    assert len(partial.read_text(encoding="utf-8").splitlines()) == 2, "header plus the one finished case"
+
+    assert quality.main(["--resume", str(partial)]) == 0
+    first, failed, *resumed = calls
+    assert resumed[0] == failed and len(resumed) == 2, "the resumed run starts at the case that failed"
+    [result] = tmp_path.glob("*.json")
+    assert [r["id"] for r in json.loads(result.read_text(encoding="utf-8"))["rows"]] == [first, *resumed]
+    assert not partial.exists()
