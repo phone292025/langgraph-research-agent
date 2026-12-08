@@ -424,21 +424,23 @@ class HeuristicReasoner:
                 msg += " Problems during research:\n" + "\n".join(f"- {e}" for e in ctx.errors)
             return msg + "\nTry rephrasing the question or check your network connection."
 
-        # Rank sources by how many question terms (plus topic terms) their best sentences share.
+        # Rank sources by how many question terms (plus topic terms) their title and best
+        # sentences share. The title counts because a section heading such as "Evaluating RAG"
+        # is often the only place the question's words appear. Ties keep retrieval order.
         q_terms = set(tokenize(ctx.question)) | set(tokenize(ctx.topic))
         ranked = []
-        for s in ctx.evidence:
+        for rank, s in enumerate(ctx.evidence):
             passage = _relevant_sentences(s["snippet"], q_terms)
-            overlap = len(set(tokenize(passage)) & q_terms)
+            overlap = len((set(tokenize(passage)) | set(tokenize(s["title"]))) & q_terms)
             if overlap:
-                ranked.append((overlap, s["id"], passage))
+                ranked.append((overlap, rank, s["id"], passage))
         ranked.sort(key=lambda r: (-r[0], r[1]))
         if not ranked:  # nothing overlaps; fall back to the first sources as-is
-            ranked = [(0, s["id"], _first_sentences(s["snippet"])) for s in ctx.evidence]
+            ranked = [(0, rank, s["id"], _first_sentences(s["snippet"])) for rank, s in enumerate(ctx.evidence)]
 
         lines = [f"Here's what I found on \"{ctx.question}\":", ""]
         seen_text = set()
-        for _, sid, passage in ranked[:6]:
+        for _, _, sid, passage in ranked[:6]:
             if passage and passage not in seen_text:
                 seen_text.add(passage)
                 lines.append(f"- {passage} [{sid}]")

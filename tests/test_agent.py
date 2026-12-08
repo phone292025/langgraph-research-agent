@@ -465,3 +465,10 @@ def test_sources_of_that_answer_lists_only_what_it_cited(settings):
 
     listing = agent.ask("t", "Which sources did you cite in that answer?")["answer"]
     assert {int(n) for n in re.findall(r"^- \[(\d+)\]", listing, re.M)} == cited
+
+
+def test_heuristic_answer_uses_the_passage_whose_heading_matches(settings):
+    # The "Evaluating RAG" section never repeats "evaluate" or "RAG" in its text, only in its heading.
+    answer = make_agent(settings).ask("t", "How do you evaluate a RAG system?")["answer"]
+    first_point = next(line for line in answer.splitlines() if line.startswith("- "))
+    assert "recall at k" in first_point
