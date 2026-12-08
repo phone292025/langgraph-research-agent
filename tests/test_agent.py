@@ -383,3 +383,22 @@ def test_footnote_marks_in_a_web_snippet_never_become_citations(settings):
     answer = agent.ask("t", "What is the Mars rover Perseverance?")["answer"]
     first_line = next(line for line in answer.splitlines() if "car-sized" in line)
     assert re.findall(r"\[(\d+)\]", first_line) == ["1"]
+
+
+def test_a_repeated_source_gives_each_turn_its_own_passage(settings, tmp_path):
+    # Two facts in one section. The second question retrieves the December passage of
+    # the same section, and the answer used to repeat the first turn's April passage.
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    (kb / "plant.md").write_text(
+        "# Plant\n\n## Maintenance schedule\n\n"
+        "The amber inspection of the press line happens every April. Crews check hydraulic seals and guards. "
+        "Results go into the maintenance log. Supervisors sign the log. Spare parts are ordered after review. "
+        "The violet calibration of the scales happens every December. Technicians use certified weights.\n",
+        encoding="utf-8",
+    )
+    agent = make_agent(settings.with_overrides(kb_dir=str(kb)))
+    agent.ask("t", "When is the amber inspection?")
+    state = agent.ask("t", "When is the violet calibration of the scales?")
+    assert "December" in state["answer"]
+    assert len(state["sources"]) == 1, "the section keeps one citation number"

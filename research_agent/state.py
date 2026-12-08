@@ -6,7 +6,7 @@ Two kinds of fields live here:
   and ``turn``, the number of questions asked so far, which the planner sets.
 * Per-turn scratch fields that ``new_turn_input`` resets for every new question:
   ``question``, ``route``, ``rationale``, ``plan``, ``iteration``,
-  ``turn_source_ids``, ``gaps``, ``errors``, ``tool_log``, ``evaluation``,
+  ``turn_source_ids``, ``turn_passages``, ``gaps``, ``errors``, ``tool_log``, ``evaluation``,
   ``citation_checks``, ``answer``.
 
 Only ``messages`` has a reducer (``operator.add``), so nodes append to it.
@@ -64,6 +64,7 @@ class ResearchState(TypedDict, total=False):
     plan: list[PlanStep]
     iteration: int
     turn_source_ids: list[int]
+    turn_passages: dict[str, str]  # source id -> the passage this turn's searches returned
     gaps: list[str]
     errors: list[str]
     tool_log: list[ToolCall]
@@ -82,6 +83,7 @@ def new_turn_input(question: str) -> ResearchState:
         "plan": [],
         "iteration": 0,
         "turn_source_ids": [],
+        "turn_passages": {},
         "gaps": [],
         "errors": [],
         "tool_log": [],

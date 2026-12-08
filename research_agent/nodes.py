@@ -43,6 +43,22 @@ def _mentions_subject(source: Source, terms: set[str]) -> bool:
     return bool(terms & set(tokenize(f"{source['title']} {source['snippet']}")))
 
 
+def _turn_evidence(state: ResearchState) -> list[Source]:
+    """This turn's sources, each with the passage this turn's searches returned.
+
+    A source keeps one citation number for the whole thread, but a later question can
+    pull a different passage from the same section or page. The stored snippet is the
+    first one found, so the evidence for this turn uses this turn's passage instead.
+    """
+    wanted = set(state.get("turn_source_ids", []))
+    passages = state.get("turn_passages", {})
+    return [
+        {**s, "snippet": passages.get(str(s["id"]), s["snippet"])}
+        for s in state.get("sources", [])
+        if s["id"] in wanted
+    ]
+
+
 def _source_label(source: Source) -> str:
     """One line for the Sources list. Book pages show only the title, which already names
     the book, page and chapter; the file name would repeat it."""
@@ -155,6 +171,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         by_url = {s["url"]: s for s in sources}
         next_id = max((s["id"] for s in sources), default=0) + 1
         turn_ids: list[int] = list(state.get("turn_source_ids", []))
+        passages: dict[str, str] = dict(state.get("turn_passages", {}))
         tool_log: list[ToolCall] = list(state.get("tool_log", []))
         errors: list[str] = list(state.get("errors", []))
         gaps: list[str] = []
@@ -230,16 +247,27 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
                     by_url[url] = existing
                 if existing["id"] not in turn_ids:
                     turn_ids.append(existing["id"])
+                key, passage = str(existing["id"]), item["snippet"]
+                if key not in passages:
+                    passages[key] = passage
+                elif passage and passage not in passages[key]:
+                    passages[key] += " ... " + passage
 
-        return {"sources": sources, "turn_source_ids": turn_ids, "tool_log": tool_log, "errors": errors, "gaps": gaps}
+        return {
+            "sources": sources,
+            "turn_source_ids": turn_ids,
+            "turn_passages": passages,
+            "tool_log": tool_log,
+            "errors": errors,
+            "gaps": gaps,
+        }
 
     # ------------------------------------------------------------------ evaluator
     def evaluator(state: ResearchState) -> ResearchState:
         iteration = state.get("iteration", 0) + 1
         topic = state.get("topic", "")
         terms = _subject_terms(topic, state["question"])
-        wanted = set(state.get("turn_source_ids", []))
-        turn_sources = [s for s in state.get("sources", []) if s["id"] in wanted]
+        turn_sources = _turn_evidence(state)
         # Count only sources that mention the subject. A search can return pages about
         # something else, and counting those let the agent answer from unrelated evidence.
         found = sum(1 for s in turn_sources if _mentions_subject(s, terms))
@@ -261,8 +289,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if route == "answer":
             evidence = sources  # answering from memory: everything this thread has collected
         else:
-            wanted = set(state.get("turn_source_ids", []))
-            evidence = [s for s in sources if s["id"] in wanted]
+            evidence = _turn_evidence(state)
             # Leave out sources that never mention the subject, so the model can't answer from
             # them. If none mention it, keep them all and let the answer say the evidence is thin.
             terms = _subject_terms(state.get("topic", ""), state["question"])
@@ -291,6 +318,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # because the model sees earlier answers in the history. Numbers that match no
         # retrieved source are made up, so they are removed from the text.
         valid = {s["id"]: s for s in sources}
+        valid.update({s["id"]: s for s in evidence})  # this turn's passages, for the check below
         text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
         # A real number can still point at a source that doesn't say what the sentence says.
         # Move each such citation to a source that does, or remove it.
