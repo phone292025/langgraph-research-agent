@@ -11,8 +11,8 @@ It scores two components on their own, so a failure can be traced to a step:
    cite only sources it actually retrieved, and fail gracefully?
 
 Everything runs offline (web tools disabled) so the numbers are repeatable.
-Answer quality (faithfulness, helpfulness) needs a judge or human review and is
-listed under "what I'd improve" in WRITEUP.md.
+Answer quality (are the sentences supported, is the answer on topic) needs a judge;
+eval/quality.py scores it.
 """
 
 from __future__ import annotations
@@ -98,12 +98,15 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         settings = load_settings(offline=True, llm_mode=llm_mode, db_path=str(Path(tmp) / "eval.sqlite"))
         agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
-        print(f"reasoner: {agent.reasoner_label}")
+        print(f"reasoner: {agent.reasoner_label} | citation check: {agent.settings.verify}")
         has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
 
-        r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
-        c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
-        agent.checkpointer.conn.close()
+        try:
+            r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
+            c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
+        finally:
+            # On Windows an open SQLite file can't be deleted with the temporary folder.
+            agent.checkpointer.conn.close()
 
     print(f"eval cases v{data['version']} | book indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
     for kind, (ok, total) in r_scores.items():
