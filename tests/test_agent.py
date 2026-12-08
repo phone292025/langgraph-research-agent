@@ -432,3 +432,10 @@ def test_off_topic_results_are_not_cited_after_the_retry(settings):
     state = agent.ask("t", "Who discovered Neptune?")
     assert "couldn't find" in state["answer"]
     assert "[1]" not in state["answer"]
+
+
+def test_offline_mode_neither_calls_web_tools_nor_reports_an_outage(settings):
+    state = make_agent(settings).ask("t", "What is a WMS?")
+    assert {c["tool"] for c in state["tool_log"]} == {"doc_search"}
+    assert not any(" failed: " in e for e in state["errors"])
+    assert "failed" not in state["answer"]

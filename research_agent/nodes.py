@@ -114,10 +114,11 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # Guard against a plan that names tools we don't have.
         steps = []
         for step in decision.steps:
-            if step.tool in registry.tools:
+            if registry.usable(step.tool):
                 steps.append({"tool": step.tool, "query": step.query.strip()})
-            else:
+            elif step.tool not in registry.tools:
                 errors.append(f"planner asked for unknown tool '{step.tool}', skipped")
+            # A known tool that offline mode turns off is dropped without an error.
         route, rationale = decision.action, decision.rationale
         # Small models sometimes say "answer" while still listing searches. Unless the question
         # is about the conversation itself (a recap), the searches win: researching costs a few
@@ -132,7 +133,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # the conversation itself skip research. Anything else gets the offline planner's steps.
         if not steps and not small_talk and not about_conversation and state.get("iteration", 0) == 0:
             fallback = heuristic.plan(ctx)
-            steps = [{"tool": s.tool, "query": s.query} for s in fallback.steps if s.tool in registry.tools]
+            steps = [{"tool": s.tool, "query": s.query} for s in fallback.steps if registry.usable(s.tool)]
             if steps:
                 route = "research"
                 rationale += " (a new question needs evidence; used the offline planner's searches)"
@@ -152,7 +153,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if (
             route == "research"
             and state.get("iteration", 0) == 0
-            and "doc_search" in registry.tools
+            and registry.usable("doc_search")
             and not any(s["tool"] == "doc_search" for s in steps)
         ):
             query = _keywords(f"{topic} {state['question']}", limit=6) or state["question"]
@@ -208,7 +209,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             # Error case: the tool failed, so try its fallbacks in order.
             if not result.ok:
                 failures.append(f"{result.tool}('{result.query}') failed: {result.error}")
-                for alt in FALLBACKS.get(result.tool, []):
+                for alt in (a for a in FALLBACKS.get(result.tool, []) if registry.usable(a)):
                     alt_result = call(alt, fallback_for=result.tool)
                     if alt_result.ok:
                         result = alt_result

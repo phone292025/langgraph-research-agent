@@ -489,8 +489,17 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self.tools)
 
+    def usable(self, name: str) -> bool:
+        """False for unknown tools and for web tools while offline mode is on.
+
+        A tool that offline mode turns off isn't an outage, so it is left out of plans and
+        fallbacks instead of being called, failing and showing up as a failed lookup.
+        """
+        tool = self.tools.get(name)
+        return tool is not None and not (tool.needs_network and self.settings.offline)
+
     def describe(self) -> str:
-        return "\n".join(f"- {t.name}: {t.description}" for t in self.tools.values())
+        return "\n".join(f"- {t.name}: {t.description}" for t in self.tools.values() if self.usable(t.name))
 
     def run(self, name: str, query: str) -> ToolResult:
         """Call a tool by name. Never raises: failures come back as ``ok=False``."""
