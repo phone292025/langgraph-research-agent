@@ -76,15 +76,18 @@ ABSTENTION = re.compile(
     re.I,
 )
 
+# Advice to the user that follows an abstention, such as "Try rephrasing the question".
+_RETRY_HINT = re.compile(r"^(?:try|please try) (?:rephrasing|asking|again)\b", re.I)
+
 
 def is_assertion(text: str) -> bool:
     """True for a sentence that states something about the world and so needs a source.
 
-    Abstentions, questions, lead-ins ending in a colon and fragments of under three content
-    words are not assertions.
+    Abstentions, retry hints, questions, lead-ins ending in a colon and fragments of under
+    three content words are not assertions.
     """
     text = text.strip()
-    if not text or text[-1] in ":?" or ABSTENTION.search(text):
+    if not text or text[-1] in ":?" or ABSTENTION.search(text) or _RETRY_HINT.match(text):
         return False
     return len(set(tokenize(text))) >= 3
 

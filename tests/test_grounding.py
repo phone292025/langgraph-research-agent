@@ -14,6 +14,7 @@ from research_agent.grounding import (
     OllamaJudge,
     SupportVerdict,
     check_citations,
+    is_assertion,
     lexical_support,
     split_claims,
     unsupported_numbers,
@@ -43,6 +44,14 @@ def test_split_claims_keeps_citations_with_their_sentence():
     assert [c.cited for c in claims] == [[1], [2], [1, 3]]
     assert claims[1].text == "It stops loops after 25 steps."
     assert claims[2].text == "Reducers append to lists."
+
+
+def test_abstentions_and_retry_hints_are_not_claims():
+    assert not is_assertion("I couldn't find sources that answer the question.")
+    assert not is_assertion("Try rephrasing the question or check your network connection.")
+    assert not is_assertion("What does the checkpointer store?")
+    assert is_assertion("Try-except blocks catch the error inside the tool.")
+    assert is_assertion("SqliteSaver writes snapshots to a SQLite file.")
 
 
 def test_lexical_support_counts_shared_content_words():
