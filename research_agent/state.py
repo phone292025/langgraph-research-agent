@@ -7,7 +7,7 @@ Two kinds of fields live here:
 * Per-turn scratch fields that ``new_turn_input`` resets for every new question:
   ``question``, ``route``, ``rationale``, ``plan``, ``iteration``,
   ``turn_source_ids``, ``gaps``, ``errors``, ``tool_log``, ``evaluation``,
-  ``answer``.
+  ``citation_checks``, ``answer``.
 
 Only ``messages`` has a reducer (``operator.add``), so nodes append to it.
 Every other field is overwritten by whatever a node returns.
@@ -67,6 +67,7 @@ class ResearchState(TypedDict, total=False):
     errors: list[str]
     tool_log: list[ToolCall]
     evaluation: str  # "replan" or "respond"
+    citation_checks: list[dict]  # citations the responder moved or removed, see grounding.py
     answer: str
 
 
@@ -84,5 +85,6 @@ def new_turn_input(question: str) -> ResearchState:
         "errors": [],
         "tool_log": [],
         "evaluation": "",
+        "citation_checks": [],
         "answer": "",
     }

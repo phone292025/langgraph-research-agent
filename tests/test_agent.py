@@ -188,10 +188,12 @@ def test_answer_with_searches_is_treated_as_research(settings):
 def test_citations_from_earlier_turns_are_listed_and_made_up_ones_removed(settings):
     agent = make_agent(settings)
     agent.ask("t", "What is LangGraph?")
-    first_turn_ids = {s["id"] for s in agent.state("t")["sources"]}
-    old_id = min(first_turn_ids)
+    old = min(agent.state("t")["sources"], key=lambda s: s["id"])
+    old_id = old["id"]
+    # The sentence repeats the earlier source's words, so the citation check keeps it.
+    reused = " ".join(old["snippet"].split()[:12])
 
-    scripted = make_agent(settings, reasoner=ScriptedReasoner([], [f"Reused fact [{old_id}] and invented [999]."]))
+    scripted = make_agent(settings, reasoner=ScriptedReasoner([], [f"{reused} [{old_id}] and invented [999]."]))
     scripted.ask("t", "What is an MES?")
     answer = scripted.state("t")["answer"]
     assert "[999]" not in answer

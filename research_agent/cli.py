@@ -48,7 +48,15 @@ def print_event(node: str, update: dict) -> None:
         color = YELLOW if decision == "replan" else GREEN
         print(f"{tag} round {update.get('iteration')} -> {color}{decision}{RESET}")
     elif node == "responder":
-        print(f"{tag} answer written")
+        checks = update.get("citation_checks", [])
+        if not checks:
+            print(f"{tag} answer written")
+            return
+        counts = {a: sum(1 for c in checks if c["action"] == a) for a in ("moved", "dropped", "removed")}
+        summary = ", ".join(f"{n} {a}" for a, n in counts.items() if n)
+        print(f"{tag} answer written; citation check: {summary}")
+        for c in checks:
+            print(f"{DIM}         {c['action']} {c['cited']} -> {c['kept']}: {_short(c['claim'], 70)}{RESET}")
 
 
 def print_answer(state: dict) -> None:

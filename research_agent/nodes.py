@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 
 from .config import Settings
+from .grounding import OllamaJudge, check_citations
 from .reasoners import META_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext, Reasoner, _keywords
 from .state import ResearchState, Source, ToolCall
 from .tools import FALLBACKS, ToolRegistry, tokenize
@@ -71,6 +72,7 @@ def _with_fallback(primary: Reasoner, backup: Reasoner, method: str, ctx):
 
 def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) -> Nodes:
     heuristic = reasoner if isinstance(reasoner, HeuristicReasoner) else HeuristicReasoner()
+    judge = OllamaJudge(settings.ollama_model, settings.ollama_url) if settings.verify == "model" else None
 
     # ------------------------------------------------------------------ planner
     def planner(state: ResearchState) -> ResearchState:
@@ -273,6 +275,15 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # retrieved source are made up, so they are removed from the text.
         valid = {s["id"]: s for s in sources}
         text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
+        # A real number can still point at a source that doesn't say what the sentence says.
+        # Move each such citation to a source that does, or remove it.
+        checks: list[dict] = []
+        if settings.verify in {"lexical", "model"}:
+            try:
+                text, checks = check_citations(text, valid, evidence, judge=judge)
+            except Exception as exc:  # a judge outage must not lose the answer
+                errors.append(f"citation check skipped ({type(exc).__name__}: {exc})")
+        removed = sum(1 for c in checks if c["action"] == "removed")
         # Only sources the answer cites are listed. An answer with no citations gets no list,
         # because listing retrieved-but-unused pages would suggest they support the answer.
         listed = [valid[n] for n in sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})]
@@ -281,10 +292,20 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         tool_failures = [e for e in errors if " failed: " in e]
         if tool_failures and "worked around" not in text:
             text += "\n\nNote: some lookups failed and were replaced by other tools:\n" + "\n".join(f"- {e}" for e in tool_failures)
+        if removed:
+            text += (
+                f"\n\nNote: {removed} sentence{'s' if removed > 1 else ''} cited a source that doesn't support "
+                f"{'them' if removed > 1 else 'it'}, so I removed those citations. Treat uncited sentences with care."
+            )
         if listed:
             text += "\n\nSources:\n" + "\n".join(f"[{s['id']}] {_source_label(s)}" for s in listed)
 
-        return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
+        return {
+            "answer": text,
+            "errors": errors,
+            "citation_checks": checks,
+            "messages": [{"role": "assistant", "content": text}],
+        }
 
     return Nodes(planner=planner, researcher=researcher, evaluator=evaluator, responder=responder)
 

@@ -29,6 +29,9 @@ class Settings:
     max_iterations: int = 2
     # Results each tool returns per call.
     max_results: int = 3
+    # How the responder checks that cited sources support each sentence: "lexical" (shared
+    # words, free), "model" (lexical, then the local model confirms) or "off".
+    verify: str = "lexical"
     # SQLite file that stores LangGraph checkpoints (conversation state).
     db_path: str = str(PROJECT_ROOT / "data" / "checkpoints.sqlite")
     # Folder of documents (.md, .txt, .pdf) searched by the doc_search tool.
@@ -57,6 +60,7 @@ def load_settings(**overrides) -> Settings:
         fail_tools=frozenset(fail),
         max_iterations=int(os.getenv("RA_MAX_ITERATIONS", Settings.max_iterations)),
         max_results=int(os.getenv("RA_MAX_RESULTS", Settings.max_results)),
+        verify=os.getenv("RA_VERIFY", Settings.verify).strip().lower(),
         db_path=os.getenv("RA_DB_PATH", Settings.db_path),
         kb_dir=os.getenv("RA_KB_DIR", Settings.kb_dir),
         extra_docs=tuple(p.strip().strip('"') for p in os.getenv("RA_EXTRA_DOCS", "").split(";") if p.strip()),

@@ -2,10 +2,11 @@
 
 Two checks share the same claim splitting:
 
-* ``lexical_support`` is free. It measures how many of a
+* ``lexical_support`` is free and runs on every answer. It measures how many of a
   sentence's content words appear in the sources it cites.
 * ``OllamaJudge`` asks a local model whether the cited sources support the sentence.
-  It is slower, so only the eval uses it.
+  It is slower, so the eval uses it and the responder only uses it when
+  ``RA_VERIFY=model``.
 
 A claim is one sentence of the answer that carries at least one citation like ``[2]``.
 """
@@ -81,9 +82,84 @@ def lexical_support(claim: str, sources: list[Source]) -> float:
     return len(words & seen) / len(words)
 
 
+# A cited source must contain at least this share of the sentence's content words. On the
+# hand-labelled claims in eval/judge_cases.json, unsupported ones scored 0.00 to 0.31 and
+# supported ones 0.50 to 1.00, except contradictions that reuse the source's words.
+SUPPORT_THRESHOLD = 0.4
+
+
 def normalize_citations(text: str) -> str:
     """Move citations that follow a full stop to before it: "x. [2]" becomes "x [2]."."""
     return _CITE_AFTER_STOP.sub(lambda m: f"{m.group(2)}{m.group(1)}", text)
+
+
+def _with_citations(raw: str, ids: list[int]) -> str:
+    """The sentence with its citations replaced by ``ids``, placed before the final stop."""
+    text = re.sub(r"\s+([.,;:!?])", r"\1", CITATION.sub("", raw)).rstrip()
+    marks = "".join(f"[{i}]" for i in ids)
+    if not marks:
+        return text
+    if text and text[-1] in ".!?":
+        return f"{text[:-1]} {marks}{text[-1]}"
+    return f"{text} {marks}"
+
+
+def check_citations(
+    answer: str,
+    sources: dict[int, Source],
+    evidence: list[Source],
+    judge: "OllamaJudge | None" = None,
+    threshold: float = SUPPORT_THRESHOLD,
+) -> tuple[str, list[dict]]:
+    """Keep each citation only if its source supports the sentence.
+
+    For each cited sentence, a cited source counts as support when it holds at least
+    ``threshold`` of the sentence's content words, and, with a ``judge``, the judge agrees.
+    A sentence whose citations all fail is moved to the evidence source that supports it
+    best, if one passes the same test. Otherwise its citations are removed, so the answer
+    no longer claims a source backs it. Returns the new text and one record per change.
+    """
+    body = answer_body(answer)
+    tail = answer[len(body):]
+    body = normalize_citations(body)
+    out, checks, cursor = [], [], 0
+    for claim in split_claims(body):
+        pos = body.find(claim.raw, cursor)
+        if pos < 0:
+            continue
+        cited = [i for i in claim.cited if i in sources]
+        scores = {i: round(lexical_support(claim.text, [sources[i]]), 2) for i in cited}
+        keep = [i for i in cited if scores[i] >= threshold]
+        reason = ""
+        if keep and judge is not None:
+            verdict = judge.supports(claim.text, [sources[i] for i in keep])
+            if verdict.verdict != "supported":
+                keep, reason = [], verdict.reason
+
+        action, new_ids = None, keep
+        if not keep:
+            others = [s for s in evidence if s["id"] not in cited]
+            best = max(others, key=lambda s: lexical_support(claim.text, [s]), default=None)
+            if best is not None and lexical_support(claim.text, [best]) >= threshold and (
+                judge is None or judge.supports(claim.text, [best]).verdict == "supported"
+            ):
+                action, new_ids = "moved", [best["id"]]
+            else:
+                action, new_ids = "removed", []
+        elif len(keep) < len(cited):
+            action = "dropped"
+
+        end = pos + len(claim.raw)
+        if action:
+            out += [body[cursor:pos], _with_citations(claim.raw, new_ids)]
+            checks.append(
+                {"claim": claim.text, "cited": cited, "kept": new_ids, "action": action, "lexical": scores, "reason": reason}
+            )
+        else:
+            out.append(body[cursor:end])
+        cursor = end
+    out.append(body[cursor:])
+    return "".join(out) + tail, checks
 
 
 # --------------------------------------------------------------------------- model judge
