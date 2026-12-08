@@ -1,6 +1,6 @@
 {
-  "version": 3,
-  "notes": "Eval cases. Checks must hold for any reasoner (heuristic or Ollama), so they test behaviour, not one planner's exact output. v2 replaced two v1 checks that only the heuristic planner passed. 'expect_doc' is a substring that should appear in the URL of at least one doc_search result. 'needs_book' cases are skipped unless RA_EXTRA_DOCS points at the AI Engineering book.",
+  "version": 4,
+  "notes": "Eval cases. Checks must hold for any reasoner (heuristic or Ollama), so they test behaviour, not one planner's exact output. v2 replaced two v1 checks that only the heuristic planner passed. 'expect_doc' is a substring that should appear in the URL of at least one doc_search result. 'needs_book' cases are skipped unless RA_EXTRA_DOCS points at the AI Engineering book. v4 adds 'paraphrase' cases that describe a section in other words, which BM25 can miss, and 'expect_none' cases, where no document is about the query and doc_search should return nothing.",
   "retrieval": [
     {"query": "langgraph checkpointer thread", "expect_doc": "langgraph.md#checkpointers-and-threads"},
     {"query": "conditional edges router", "expect_doc": "langgraph.md#nodes-and-edges"},
@@ -19,7 +19,22 @@
     {"query": "bill of materials MRP", "expect_doc": "manufacturing_systems.md#erp"},
     {"query": "hallucination", "expect_doc": ".pdf#page=", "needs_book": true},
     {"query": "finetuning versus prompt engineering", "expect_doc": ".pdf#page=", "needs_book": true},
-    {"query": "AI judge evaluation bias", "expect_doc": ".pdf#page=", "needs_book": true}
+    {"query": "AI judge evaluation bias", "expect_doc": ".pdf#page=", "needs_book": true},
+    {"query": "keep the chat going after the program is closed and reopened", "expect_doc": "langgraph.md#checkpointers-and-threads", "kind": "paraphrase"},
+    {"query": "stop an agent from looping forever", "expect_doc": "langgraph.md#loops-and-recursion-limit", "kind": "paraphrase"},
+    {"query": "let a person sign off before the agent continues", "expect_doc": "langgraph.md#human-in-the-loop", "kind": "paraphrase"},
+    {"query": "show the user which step is running right now", "expect_doc": "langgraph.md#streaming", "kind": "paraphrase"},
+    {"query": "fan out sub-questions and handle each one at the same time", "expect_doc": "langgraph.md#map-reduce-with-send", "kind": "paraphrase"},
+    {"query": "the model thinks, uses a tool, looks at the result, and repeats", "expect_doc": "agent_design_patterns.md#react", "kind": "paraphrase"},
+    {"query": "what to do when a search service is down", "expect_doc": "agent_design_patterns.md#tool-design", "kind": "paraphrase"},
+    {"query": "remembering user preferences between separate chats", "expect_doc": "agent_design_patterns.md#memory", "kind": "paraphrase"},
+    {"query": "finding passages that mean the same thing but use different words", "expect_doc": "retrieval_augmented_generation.md#embedding-based-retrieval", "kind": "paraphrase"},
+    {"query": "splitting long files into smaller pieces before search", "expect_doc": "retrieval_augmented_generation.md#chunking", "kind": "paraphrase"},
+    {"query": "software that tracks where each pallet sits on the shelves", "expect_doc": "manufacturing_systems.md#wms", "kind": "paraphrase"},
+    {"query": "linking a finished product back to the raw material batches it used", "expect_doc": "manufacturing_systems.md#mes", "kind": "paraphrase"},
+    {"query": "Zxqv plorbtastic wumble", "expect_none": true},
+    {"query": "sourdough bread baking temperature", "expect_none": true},
+    {"query": "capital city of Australia", "expect_none": true}
   ],
   "conversations": [
     {

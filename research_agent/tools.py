@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Callable
 import requests
 
 from .config import Settings
+from .embeddings import EmbeddingError, OllamaEmbedder, cosine, embedder_available
 
 USER_AGENT = "langgraph-research-assistant/0.1 (educational project)"
 HTTP_TIMEOUT = 10  # seconds
@@ -198,7 +200,12 @@ def _pdf_title(path: Path) -> str:
 
 
 class LocalDocIndex:
-    """BM25 retrieval over local documents.
+    """BM25 retrieval over local documents, plus embeddings when an embedder is given.
+
+    With an embedder, a search merges the BM25 ranking with the embedding ranking by
+    reciprocal rank fusion. Chunks below ``min_similarity`` never enter the embedding
+    ranking, so a query about nothing in the documents still returns nothing. If the
+    embedding model fails, the index logs why and keeps working on BM25 alone.
 
     * Markdown and text files: each ``##`` heading starts a new chunk.
     * PDF files: each page is split into passages of at most 180 words, labelled
@@ -210,10 +217,23 @@ class LocalDocIndex:
     K1 = 1.5
     B = 0.75
     PDF_PASSAGE_WORDS = 180
+    RRF_K = 60  # the usual constant for reciprocal rank fusion
+    SEMANTIC_CANDIDATES = 20
 
-    def __init__(self, kb_dir: str, extra_paths: tuple[str, ...] = ()):
+    def __init__(
+        self,
+        kb_dir: str,
+        extra_paths: tuple[str, ...] = (),
+        embedder: "OllamaEmbedder | None" = None,
+        min_similarity: float = 0.0,
+    ):
         self.chunks: list[_Chunk] = []
         self.load_errors: list[str] = []
+        self.embedder = embedder
+        self.min_similarity = min_similarity
+        self.embed_error = ""
+        self._vectors: list | None = None
+        self._lock = threading.Lock()
         self._load_dir(Path(kb_dir))
         for raw in extra_paths:
             p = Path(raw).expanduser()
@@ -322,14 +342,16 @@ class LocalDocIndex:
                 if len(passage) >= 80:
                     self._add(label, url, passage)
 
-    def search(self, query: str, k: int) -> list[dict]:
-        q_terms = set(tokenize(query))
-        if not q_terms or not self.chunks:
-            return []
+    @property
+    def mode(self) -> str:
+        return "hybrid" if self.embedder is not None else "bm25"
+
+    def _bm25(self, q_terms: set[str]) -> list[int]:
+        """Chunk indexes ranked by BM25, best first."""
         # A chunk must match at least half of the query terms to count as relevant.
         min_matches = max(1, math.ceil(len(q_terms) / 2))
         scored = []
-        for c in self.chunks:
+        for i, c in enumerate(self.chunks):
             matched = [t for t in q_terms if t in c.tokens]
             if len(matched) < min_matches:
                 continue
@@ -338,10 +360,47 @@ class LocalDocIndex:
                 tf = c.tokens[t]
                 denom = tf + self.K1 * (1 - self.B + self.B * c.length / self.avg_len)
                 score += self.idf.get(t, 0.0) * tf * (self.K1 + 1) / denom
-            scored.append((score, c))
+            scored.append((score, i))
         scored.sort(key=lambda x: x[0], reverse=True)
+        return [i for _, i in scored]
+
+    def _disable_embeddings(self, exc: Exception) -> None:
+        self.embedder = None
+        self.embed_error = f"embeddings off, using BM25 only: {exc}"
+
+    def _semantic(self, query: str) -> list[int]:
+        """Chunk indexes whose embedding is close enough to the query's, best first."""
+        if self.embedder is None:
+            return []
+        try:
+            with self._lock:  # the researcher runs searches in parallel; embed the chunks once
+                if self._vectors is None:
+                    self._vectors = self.embedder.embed_documents([f"{c.title}\n{c.text}" for c in self.chunks])
+            q = self.embedder.embed_query(query)
+        except EmbeddingError as exc:
+            self._disable_embeddings(exc)
+            return []
+        sims = [(cosine(q, v), i) for i, v in enumerate(self._vectors)]
+        sims = [s for s in sims if s[0] >= self.min_similarity]
+        sims.sort(key=lambda x: x[0], reverse=True)
+        return [i for _, i in sims[: self.SEMANTIC_CANDIDATES]]
+
+    def search(self, query: str, k: int) -> list[dict]:
+        q_terms = set(tokenize(query))
+        if not q_terms or not self.chunks:
+            return []
+        ranked = self._bm25(q_terms)
+        semantic = self._semantic(query)
+        if semantic:
+            # Reciprocal rank fusion: each list adds 1 / (60 + rank) for a chunk it ranks.
+            # It needs no score scaling, because BM25 scores and cosines aren't comparable.
+            fused: dict[int, float] = {}
+            for ranking in (ranked[: self.SEMANTIC_CANDIDATES], semantic):
+                for rank, i in enumerate(ranking):
+                    fused[i] = fused.get(i, 0.0) + 1.0 / (self.RRF_K + rank + 1)
+            ranked = sorted(fused, key=lambda i: fused[i], reverse=True)
         results, seen_urls = [], set()
-        for _, c in scored:
+        for c in (self.chunks[i] for i in ranked):
             if c.url in seen_urls:  # one passage per page or section
                 continue
             seen_urls.add(c.url)
@@ -361,10 +420,22 @@ FALLBACKS: dict[str, list[str]] = {
 }
 
 
+def make_embedder(settings: Settings) -> tuple[OllamaEmbedder | None, str]:
+    """The embedder for doc_search, or None for BM25 only, with a one-line reason."""
+    if settings.retrieval == "bm25":
+        return None, "BM25"
+    ok, reason = embedder_available(settings.embed_model, settings.ollama_url)
+    if not ok:
+        return None, f"BM25 ({reason})"
+    cache = str(Path(settings.db_path).parent / "embeddings")
+    return OllamaEmbedder(settings.embed_model, settings.ollama_url, cache), f"hybrid: BM25 + {settings.embed_model}"
+
+
 class ToolRegistry:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self._index = LocalDocIndex(settings.kb_dir, settings.extra_docs)
+        embedder, self.retrieval_note = make_embedder(settings)
+        self._index = LocalDocIndex(settings.kb_dir, settings.extra_docs, embedder, settings.min_similarity)
         self.load_errors = self._index.load_errors
         self.tools: dict[str, Tool] = {}
         self.register(
@@ -395,6 +466,15 @@ class ToolRegistry:
                 needs_network=False,
             )
         )
+
+    @property
+    def docs_summary(self) -> str:
+        return self._index.sources_summary
+
+    @property
+    def retrieval_warning(self) -> str:
+        """Set when the embedding model failed mid-session and doc_search fell back to BM25."""
+        return self._index.embed_error
 
     def register(self, tool: Tool) -> None:
         self.tools[tool.name] = tool

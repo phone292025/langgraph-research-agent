@@ -1,0 +1,139 @@
+"""Tests for hybrid doc_search: BM25 plus embeddings, merged by reciprocal rank fusion.
+
+A fake embedder stands in for Ollama, so the tests are deterministic and need no model.
+"""
+
+from __future__ import annotations
+
+from array import array
+
+import requests
+
+from research_agent.config import Settings
+from research_agent.embeddings import EmbeddingError, OllamaEmbedder, _normalize
+from research_agent.tools import LocalDocIndex, ToolRegistry, make_embedder
+
+# Concept words the fake embedder recognises. Texts that share a concept get similar vectors.
+CONCEPTS = [
+    {"restart", "reopened", "resumes", "conversation", "chat"},
+    {"loop", "looping", "forever", "recursion", "runaway"},
+    {"warehouse", "pallet", "shelves", "picking", "bin"},
+]
+
+
+class FakeEmbedder:
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.document_calls = 0
+
+    def _vec(self, text: str) -> array:
+        words = set(text.lower().replace(",", " ").split())
+        return _normalize([len(words & c) + 0.01 for c in CONCEPTS] + [0.01])
+
+    def embed_query(self, text: str) -> array:
+        if self.fail:
+            raise EmbeddingError("server went away")
+        return self._vec(text)
+
+    def embed_documents(self, texts: list[str]) -> list[array]:
+        self.document_calls += 1
+        return [self._vec(t) for t in texts]
+
+
+def write_docs(tmp_path) -> str:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    (kb / "notes.md").write_text(
+        "# Notes\n\n"
+        "## Checkpointers\n\nA saved thread resumes that conversation, even after a process restart.\n\n"
+        "## Recursion limit\n\nEach run has a recursion limit that stops runaway loops.\n\n"
+        "## WMS\n\nA warehouse management system tracks bin locations, picking and put-away.\n",
+        encoding="utf-8",
+    )
+    return str(kb)
+
+
+def test_bm25_alone_misses_a_paraphrase_that_embeddings_find(tmp_path):
+    kb = write_docs(tmp_path)
+    query = "keep the chat going after the program is reopened"
+    assert LocalDocIndex(kb).search(query, 3) == []
+    hits = LocalDocIndex(kb, embedder=FakeEmbedder(), min_similarity=0.6).search(query, 3)
+    assert hits[0]["url"].endswith("#checkpointers")
+
+
+def test_keyword_hits_still_rank_first_with_embeddings_on(tmp_path):
+    hits = LocalDocIndex(write_docs(tmp_path), embedder=FakeEmbedder(), min_similarity=0.6).search("recursion limit", 3)
+    assert hits[0]["url"].endswith("#recursion-limit")
+
+
+def test_unrelated_query_returns_nothing(tmp_path):
+    index = LocalDocIndex(write_docs(tmp_path), embedder=FakeEmbedder(), min_similarity=0.6)
+    assert index.search("sourdough bread temperature", 3) == []
+
+
+def test_chunks_are_embedded_once(tmp_path):
+    embedder = FakeEmbedder()
+    index = LocalDocIndex(write_docs(tmp_path), embedder=embedder, min_similarity=0.6)
+    index.search("pallet on the shelves", 3)
+    index.search("looping forever", 3)
+    assert embedder.document_calls == 1
+
+
+def test_embedding_failure_falls_back_to_bm25(tmp_path):
+    index = LocalDocIndex(write_docs(tmp_path), embedder=FakeEmbedder(fail=True), min_similarity=0.6)
+    hits = index.search("recursion limit", 3)
+    assert hits[0]["url"].endswith("#recursion-limit"), "BM25 still answers"
+    assert index.mode == "bm25"
+    assert "server went away" in index.embed_error
+
+
+def test_auto_mode_uses_bm25_when_the_embedding_model_is_missing(monkeypatch, tmp_path):
+    class Tags:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": [{"name": "qwen3:8b"}]}
+
+    monkeypatch.setattr(requests, "get", lambda url, timeout=None: Tags())
+    embedder, note = make_embedder(Settings(retrieval="auto", db_path=str(tmp_path / "cp.sqlite")))
+    assert embedder is None
+    assert "ollama pull nomic-embed-text" in note
+
+
+def test_bm25_mode_never_contacts_ollama(monkeypatch, tmp_path):
+    def boom(*a, **kw):
+        raise AssertionError("bm25 mode should not call Ollama")
+
+    monkeypatch.setattr(requests, "get", boom)
+    registry = ToolRegistry(Settings(retrieval="bm25", offline=True, db_path=str(tmp_path / "cp.sqlite")))
+    assert registry.retrieval_note == "BM25"
+
+
+def test_embedder_caches_vectors_on_disk(monkeypatch, tmp_path):
+    calls = []
+
+    class Reply:
+        def __init__(self, n):
+            self.n = n
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"embeddings": [[1.0, 0.0]] * self.n}
+
+    def post(url, json=None, timeout=None):
+        calls.append(json["input"])
+        return Reply(len(json["input"]))
+
+    monkeypatch.setattr(requests, "post", post)
+    OllamaEmbedder("nomic-embed-text", "http://x", str(tmp_path)).embed_documents(["a", "b"])
+    again = OllamaEmbedder("nomic-embed-text", "http://x", str(tmp_path)).embed_documents(["a", "b", "c"])
+    assert calls == [["search_document: a", "search_document: b"], ["search_document: c"]]
+    assert len(again) == 3
+    assert json_files(tmp_path) == ["nomic-embed-text.json"]
+
+
+def json_files(folder) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if p.suffix == ".json")

@@ -15,7 +15,8 @@ from research_agent.reasoners import HeuristicReasoner, PlanDecision, PlanStepMo
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     # offline=True makes web_search and wikipedia fail fast, so results come from the local docs.
-    return Settings(llm_mode="heuristic", offline=True, db_path=str(tmp_path / "cp.sqlite"))
+    # BM25 only, so results don't depend on whether this machine has an embedding model.
+    return Settings(llm_mode="heuristic", offline=True, retrieval="bm25", db_path=str(tmp_path / "cp.sqlite"))
 
 
 def make_agent(settings: Settings, reasoner=None) -> ResearchAgent:

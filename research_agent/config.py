@@ -32,6 +32,12 @@ class Settings:
     # How the responder checks that cited sources support each sentence: "lexical" (shared
     # words, free), "model" (lexical, then the local model confirms) or "off".
     verify: str = "lexical"
+    # doc_search ranking: "auto" adds embeddings when the embedding model is pulled,
+    # "hybrid" asks for them (falling back to BM25 if Ollama is down), "bm25" never uses them.
+    retrieval: str = "auto"
+    embed_model: str = "nomic-embed-text"
+    # Chunks less similar than this to the query never enter the embedding ranking.
+    min_similarity: float = 0.6
     # SQLite file that stores LangGraph checkpoints (conversation state).
     db_path: str = str(PROJECT_ROOT / "data" / "checkpoints.sqlite")
     # Folder of documents (.md, .txt, .pdf) searched by the doc_search tool.
@@ -61,6 +67,9 @@ def load_settings(**overrides) -> Settings:
         max_iterations=int(os.getenv("RA_MAX_ITERATIONS", Settings.max_iterations)),
         max_results=int(os.getenv("RA_MAX_RESULTS", Settings.max_results)),
         verify=os.getenv("RA_VERIFY", Settings.verify).strip().lower(),
+        retrieval=os.getenv("RA_RETRIEVAL", Settings.retrieval).strip().lower(),
+        embed_model=os.getenv("RA_EMBED_MODEL", Settings.embed_model),
+        min_similarity=float(os.getenv("RA_MIN_SIMILARITY", Settings.min_similarity)),
         db_path=os.getenv("RA_DB_PATH", Settings.db_path),
         kb_dir=os.getenv("RA_KB_DIR", Settings.kb_dir),
         extra_docs=tuple(p.strip().strip('"') for p in os.getenv("RA_EXTRA_DOCS", "").split(";") if p.strip()),

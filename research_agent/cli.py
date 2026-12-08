@@ -65,6 +65,17 @@ def print_answer(state: dict) -> None:
     print()
 
 
+_warned: set[str] = set()
+
+
+def warn_retrieval(agent) -> None:
+    """Say once if the embedding model failed and doc_search fell back to BM25."""
+    warning = agent.registry.retrieval_warning
+    if warning and warning not in _warned:
+        _warned.add(warning)
+        print(f"{YELLOW}warning: {warning}{RESET}")
+
+
 def show_sources(state: dict) -> None:
     sources = state.get("sources", [])
     if not sources:
@@ -116,12 +127,14 @@ def main(argv: list[str] | None = None) -> int:
     thread = args.thread
     on_event = None if args.quiet else print_event
 
-    print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(agent.registry.names)} | docs: {agent.registry._index.sources_summary}{RESET}")
+    print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(agent.registry.names)} | docs: {agent.registry.docs_summary}{RESET}")
+    print(f"{DIM}doc_search: {agent.registry.retrieval_note} | citation check: {settings.verify}{RESET}")
     for err in agent.registry.load_errors:
         print(f"{YELLOW}warning: {err}{RESET}")
 
     if args.ask:
         print_answer(agent.ask(thread, args.ask, on_event))
+        warn_retrieval(agent)
         return 0
 
     existing = agent.state(thread)
@@ -157,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             print_answer(agent.ask(thread, question, on_event))
+            warn_retrieval(agent)
         except Exception as exc:  # keep the chat alive even if a turn blows up
             print(f"{RED}This turn failed: {type(exc).__name__}: {exc}{RESET}")
             print("The conversation so far is still saved. Try again or rephrase.")

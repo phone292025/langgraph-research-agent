@@ -99,7 +99,8 @@ def test_judge_catches_a_contradiction_that_shares_the_sources_words():
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
-    return Settings(llm_mode="heuristic", offline=True, db_path=str(tmp_path / "cp.sqlite"))
+    # BM25 only, so results don't depend on whether this machine has an embedding model.
+    return Settings(llm_mode="heuristic", offline=True, retrieval="bm25", db_path=str(tmp_path / "cp.sqlite"))
 
 
 def ask_scripted(settings: Settings, answer: str) -> dict:

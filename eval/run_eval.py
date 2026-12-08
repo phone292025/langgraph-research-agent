@@ -5,6 +5,8 @@
 It scores two components on their own, so a failure can be traced to a step:
 
 1. Retrieval: does doc_search return the expected section in its top k results?
+   Keyword cases share words with their section, paraphrase cases describe it in
+   other words, and no-match cases should return nothing at all.
 2. Conversations: does the graph take the expected route, resolve follow-ups,
    cite only sources it actually retrieved, and fail gracefully?
 
@@ -28,19 +30,24 @@ from research_agent.tools import ToolRegistry
 CASES = Path(__file__).with_name("cases.json")
 
 
-def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) -> tuple[int, int, list[str]]:
-    passed, total, failures = 0, 0, []
+def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) -> tuple[dict, list[str]]:
+    """Scores per kind of case: 'keyword' (the original cases), 'paraphrase' and 'none'."""
+    scores: dict[str, list[int]] = {}
+    failures = []
     for case in cases:
         if case.get("needs_book") and not has_book:
             continue
-        total += 1
+        kind = "none" if case.get("expect_none") else case.get("kind", "keyword")
         result = registry.run("doc_search", case["query"])
         urls = [item["url"] for item in result.items]
-        if any(case["expect_doc"] in u for u in urls):
-            passed += 1
-        else:
-            failures.append(f"retrieval '{case['query']}': wanted {case['expect_doc']}, got {urls}")
-    return passed, total, failures
+        ok = not urls if case.get("expect_none") else any(case["expect_doc"] in u for u in urls)
+        score = scores.setdefault(kind, [0, 0])
+        score[0] += ok
+        score[1] += 1
+        if not ok:
+            wanted = "nothing" if case.get("expect_none") else case["expect_doc"]
+            failures.append(f"retrieval '{case['query']}': wanted {wanted}, got {urls}")
+    return scores, failures
 
 
 def eval_conversations(cases: list[dict], agent: ResearchAgent) -> tuple[int, int, list[str]]:
@@ -91,12 +98,14 @@ def main() -> int:
         print(f"reasoner: {agent.reasoner_label}")
         has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
 
-        r_pass, r_total, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
+        r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
         c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
         agent.checkpointer.conn.close()
 
-    print(f"eval cases v{data['version']} | book indexed: {has_book}")
-    print(f"retrieval hit@{settings.max_results}: {r_pass}/{r_total}")
+    print(f"eval cases v{data['version']} | book indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
+    for kind, (ok, total) in r_scores.items():
+        label = "no match, returns nothing" if kind == "none" else f"{kind} hit@{settings.max_results}"
+        print(f"retrieval {label + ':':28} {ok}/{total}")
     print(f"conversation turns:  {c_pass}/{c_total}")
     for f in r_fail + c_fail:
         print(f"  FAIL {f}")
