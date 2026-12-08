@@ -47,6 +47,22 @@ class Settings:
     # They are read in place and never copied into the project.
     extra_docs: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        """Reject settings that would fail later in a confusing way, such as max_results=0."""
+        choices = {
+            "llm_mode": {"auto", "ollama", "heuristic"},
+            "verify": {"auto", "lexical", "model", "off"},
+            "retrieval": {"auto", "hybrid", "bm25"},
+        }
+        for name, allowed in choices.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name} must be one of {', '.join(sorted(allowed))}, not {getattr(self, name)!r}")
+        for name in ("max_iterations", "max_results"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1, not {getattr(self, name)}")
+        if not 0.0 <= self.min_similarity <= 1.0:
+            raise ValueError(f"min_similarity must be between 0 and 1, not {self.min_similarity}")
+
     def with_overrides(self, **kwargs) -> "Settings":
         clean = {k: v for k, v in kwargs.items() if v is not None}
         return replace(self, **clean)
@@ -54,6 +70,16 @@ class Settings:
 
 def _flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _number(name: str, default, cast):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, not {raw!r}") from None
 
 
 def load_settings(**overrides) -> Settings:
@@ -65,12 +91,12 @@ def load_settings(**overrides) -> Settings:
         ollama_url=os.getenv("RA_OLLAMA_URL", Settings.ollama_url),
         offline=_flag("RA_OFFLINE"),
         fail_tools=frozenset(fail),
-        max_iterations=int(os.getenv("RA_MAX_ITERATIONS", Settings.max_iterations)),
-        max_results=int(os.getenv("RA_MAX_RESULTS", Settings.max_results)),
+        max_iterations=_number("RA_MAX_ITERATIONS", Settings.max_iterations, int),
+        max_results=_number("RA_MAX_RESULTS", Settings.max_results, int),
         verify=os.getenv("RA_VERIFY", Settings.verify).strip().lower(),
         retrieval=os.getenv("RA_RETRIEVAL", Settings.retrieval).strip().lower(),
         embed_model=os.getenv("RA_EMBED_MODEL", Settings.embed_model),
-        min_similarity=float(os.getenv("RA_MIN_SIMILARITY", Settings.min_similarity)),
+        min_similarity=_number("RA_MIN_SIMILARITY", Settings.min_similarity, float),
         db_path=os.getenv("RA_DB_PATH", Settings.db_path),
         kb_dir=os.getenv("RA_KB_DIR", Settings.kb_dir),
         extra_docs=tuple(p.strip().strip('"') for p in os.getenv("RA_EXTRA_DOCS", "").split(";") if p.strip()),

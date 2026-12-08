@@ -472,3 +472,21 @@ def test_heuristic_answer_uses_the_passage_whose_heading_matches(settings):
     answer = make_agent(settings).ask("t", "How do you evaluate a RAG system?")["answer"]
     first_point = next(line for line in answer.splitlines() if line.startswith("- "))
     assert "recall at k" in first_point
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"max_results": 0}, {"max_iterations": 0}, {"verify": "strict"}, {"retrieval": "vector"}, {"min_similarity": 1.5}],
+)
+def test_bad_settings_are_rejected_at_startup(bad):
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        Settings(**bad)
+
+
+def test_cli_reports_a_bad_setting_instead_of_crashing(monkeypatch, capsys):
+    from research_agent.cli import main
+
+    monkeypatch.setenv("RA_MAX_RESULTS", "three")
+    assert main(["--ask", "hi"]) == 2
+    assert "RA_MAX_RESULTS must be a number" in capsys.readouterr().err
+

@@ -122,7 +122,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quiet", action="store_true", help="hide the per-node trace")
     args = parser.parse_args(argv)
 
-    settings = load_settings(offline=args.offline, llm_mode=args.llm)
+    try:
+        settings = load_settings(offline=args.offline, llm_mode=args.llm)
+    except ValueError as exc:
+        print(f"settings error: {exc}", file=sys.stderr)
+        return 2
     agent = ResearchAgent(settings)
     thread = args.thread
     on_event = None if args.quiet else print_event
