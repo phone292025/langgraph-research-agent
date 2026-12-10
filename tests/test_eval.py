@@ -95,6 +95,7 @@ def test_a_stopped_run_saves_finished_cases_and_resumes(monkeypatch, tmp_path):
     # main() reads RA_* settings; keep this machine's .env (an extra PDF, embeddings) out of it.
     monkeypatch.setenv("RA_EXTRA_DOCS", "")
     monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setenv("RA_VERIFY", "auto")  # a model check here would call a real Ollama server
     monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
     monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "test: no server")))
     real_run_case = quality.run_case
