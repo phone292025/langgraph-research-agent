@@ -1,12 +1,14 @@
 """Small offline eval: scores retrieval and graph behaviour with exact checks.
 
     python -m eval.run_eval
+    python -m eval.run_eval --end-to-end
 
 It scores two components on their own, so a failure can be traced to a step:
 
 1. Retrieval: does doc_search return the expected section in its top k results?
    Keyword cases share words with their section, paraphrase cases describe it in
-   other words, and no-match cases should return nothing at all.
+   other words, and no-match cases should return nothing at all. With --end-to-end,
+   score the final answer's citations and abstentions instead of the raw search.
 2. Conversations: does the graph take the expected route, resolve follow-ups,
    cite only sources it actually retrieved, and fail gracefully?
 
@@ -25,6 +27,7 @@ from pathlib import Path
 
 from research_agent.config import load_settings
 from research_agent.graph import ResearchAgent, open_checkpointer
+from research_agent.grounding import ABSTENTION, is_assertion, split_sentences
 from research_agent.tools import ToolRegistry
 
 CASES = Path(__file__).with_name("cases.json")
@@ -50,6 +53,37 @@ def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) ->
             wanted = "nothing" if case.get("expect_none") else case["expect_doc"]
             got = urls if result.ok else f"an error ({result.error})"
             failures.append(f"retrieval '{case['query']}': wanted {wanted}, got {got}")
+    return scores, failures
+
+
+def eval_answer_sources(cases: list[dict], agent: ResearchAgent, has_book: bool) -> tuple[dict, list[str]]:
+    """Ask each retrieval question in a fresh thread and inspect citations in the answer body."""
+    scores: dict[str, list[int]] = {}
+    failures = []
+    for i, case in enumerate(cases):
+        if case.get("needs_book") and not has_book:
+            continue
+        state = agent.ask(f"citation-{i}", case["query"])
+        claims = split_sentences(state["answer"])
+        cited = {n for claim in claims for n in claim.cited}
+        urls = [s["url"] for s in state.get("sources", []) if s["id"] in cited]
+        if case.get("expect_none"):
+            kind = "abstention"
+            wanted = "an explicit abstention without citations"
+            ok = (
+                not cited and any(ABSTENTION.search(c.text) for c in claims)
+                and not any(is_assertion(c.text) for c in claims)
+                and any(c["ok"] for c in state["tool_log"])
+            )
+        else:
+            kind = case.get("kind", "keyword")
+            wanted = case["expect_doc"]
+            ok = any(wanted in url for url in urls)
+        score = scores.setdefault(kind, [0, 0])
+        score[0] += ok
+        score[1] += 1
+        if not ok:
+            failures.append(f"answer '{case['query']}': wanted {wanted}, cited {urls}, errors {state['errors']}")
     return scores, failures
 
 
@@ -102,7 +136,11 @@ def main() -> int:
         has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
 
         try:
-            r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
+            end_to_end = "--end-to-end" in sys.argv
+            if end_to_end:
+                r_scores, r_fail = eval_answer_sources(data["retrieval"], agent, has_book)
+            else:
+                r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
             c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
         finally:
             # On Windows an open SQLite file can't be deleted with the temporary folder.
@@ -110,6 +148,10 @@ def main() -> int:
 
     print(f"eval cases v{data['version']} | book indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
     for kind, (ok, total) in r_scores.items():
+        if end_to_end:
+            label = kind if kind == "abstention" else f"{kind} cites expected source"
+            print(f"answer {label + ':':34} {ok}/{total}")
+            continue
         label = "no match, returns nothing" if kind == "none" else f"{kind} hit@{settings.max_results}"
         print(f"retrieval {label + ':':28} {ok}/{total}")
     print(f"conversation turns:  {c_pass}/{c_total}")

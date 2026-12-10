@@ -51,6 +51,97 @@ def test_research_turn_calls_tools_and_cites_sources(settings):
     assert "[1]" in state["answer"]
 
 
+def test_one_sided_comparison_retries_and_reports_the_missing_subject(settings):
+    agent = make_agent(settings)
+    state = agent.ask("t", "Compare ERP and Zorblax")
+    assert state["iteration"] == 2
+    assert state["gaps"] == ["Zorblax"]
+    assert all("zorblax" in s["query"].lower() for s in state["plan"])
+    assert "I couldn't find evidence for Zorblax" in state["answer"]
+    assert "enterprise resource planning" in state["answer"]
+    assert "Sources:" in state["answer"]
+    followup = agent.ask("t", "What is LangGraph?")
+    assert "Zorblax" not in followup["answer"]
+
+
+def test_comparison_recovers_from_a_search_that_only_returned_the_other_side(settings):
+    from research_agent.tools import Tool
+
+    agent = make_agent(settings)
+
+    def lookup(query):
+        if "mes" in query.lower() and query.lower() != "mes":
+            return [{"title": "MES", "url": "mes", "snippet": "MES records work on the factory floor."}]
+        return [
+            {"title": "ERP and MES: ERP", "url": str(i), "snippet": "ERP handles finance and production planning."}
+            for i in range(3)
+        ]
+
+    agent.registry.register(Tool("doc_search", "test", lookup, False))
+    state = agent.ask("t", "What is the difference between ERP and MES?")
+    assert state["iteration"] == 2 and not state["gaps"]
+    assert "factory floor" in state["answer"] and "finance" in state["answer"]
+    assert "incomplete" not in state["answer"]
+
+
+def test_comparison_resolves_followup_and_prefers_the_two_specific_sections(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is ERP?")
+    state = agent.ask("t", "How does it compare to MES for manufacturing?")
+    assert state["iteration"] == 1
+    assert "manufacturing_systems.md#erp" in state["answer"]
+    assert "manufacturing_systems.md#mes" in state["answer"]
+    assert "manufacturing_systems.md#wms" not in state["answer"]
+
+
+@pytest.mark.parametrize(
+    "question, subjects",
+    [
+        ("Compare ERP and MES", ["ERP", "MES"]),
+        ("What is the difference between a reducer and a checkpointer?", ["reducer", "checkpointer"]),
+        ("When should I use RAG versus finetuning?", ["RAG", "finetuning"]),
+        ("Should I pick ERP vs MES for manufacturing?", ["ERP", "MES"]),
+        ("Is it better to use BM25 or embeddings, BM25 vs embeddings?", []),
+        ("Which is better: BM25 vs embeddings?", ["BM25", "embeddings"]),
+        ("Compare the pros and cons of BM25.", []),
+        ("What are the advantages and disadvantages of RAG compared to finetuning?", []),
+        ("Is a checkpointer better with SQLite or Postgres, and how do they compare with each other?", []),
+    ],
+)
+def test_comparison_needs_two_short_named_subjects(question, subjects):
+    from research_agent.reasoners import comparison_subjects
+
+    assert comparison_subjects(question, "LangGraph") == subjects
+
+
+@pytest.mark.parametrize(
+    "question, section",
+    [
+        ("Compare the pros and cons of BM25.", "#term-based-retrieval"),
+        ("Should I pick ERP vs MES for manufacturing?", "manufacturing_systems.md#erp"),
+    ],
+)
+def test_questions_that_only_look_like_comparisons_still_get_answers(settings, question, section):
+    state = make_agent(settings).ask("t", question)
+    assert "couldn't find" not in state["answer"]
+    assert section in state["answer"]
+
+
+def test_failed_model_check_replaces_the_unchecked_draft(settings, monkeypatch):
+    def unavailable(*args):
+        raise ConnectionError("judge unavailable")
+
+    monkeypatch.setattr("research_agent.nodes.OllamaJudge.supports", unavailable)
+    draft = "LangGraph runs exclusively on wind turbines [1]. It costs 999 dollars."
+    agent = make_agent(settings.with_overrides(verify="model"), ScriptedReasoner([], [draft]))
+    state = agent.ask("t", "What is LangGraph?")
+    assert "wind turbines" not in state["answer"] and "999" not in state["answer"]
+    assert "Sources:" in state["answer"]
+    assert "verification failed" in state["answer"]
+    assert "judge unavailable" in str(state["errors"])
+    assert state["messages"][-1]["content"] == state["answer"]
+
+
 def test_state_survives_restart_and_follow_up_uses_topic(settings):
     first = make_agent(settings)
     first.ask("t", "What is retrieval-augmented generation?")

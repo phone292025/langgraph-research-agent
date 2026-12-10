@@ -16,9 +16,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .config import Settings
+from .evidence import distinct_passages, source_key, turn_evidence
 from .grounding import OllamaJudge, check_citations
-from .reasoners import META_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext, Reasoner, _keywords
-from .state import ResearchState, Source, ToolCall
+from .reasoners import (
+    META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext,
+    Reasoner, _keywords, comparison_subjects, subject_sources,
+)
+from .state import PlanStep, ResearchState, Source, ToolCall
 from .tools import FALLBACKS, ToolRegistry, ToolResult, tokenize
 
 # Stop the evaluator from looping once a turn has at least this many sources.
@@ -27,36 +31,36 @@ ENOUGH_EVIDENCE = 3
 SOURCE_LIST_PATTERN = re.compile(r"\b(which|what|list|show)\b.*\bsources?\b", re.I)
 
 
-def _subject_terms(topic: str, question: str) -> set[str]:
-    """Stemmed words that a source must contain at least one of to count as on topic."""
-    return set(tokenize(f"{topic} {question}"))
-
-
-def _mentions_subject(source: Source, terms: set[str]) -> bool:
-    """True if the source's title or snippet shares a word with the topic or question.
-
-    It is a cheap relevance check. It rejects pages that share no word at all with the
-    subject, like the LangChain page a search returned for "What is LangGraph?".
-    """
-    if not terms:
-        return True
-    return bool(terms & set(tokenize(f"{source['title']} {source['snippet']}")))
-
-
-def _turn_evidence(state: ResearchState) -> list[Source]:
-    """This turn's sources, each with the passage this turn's searches returned.
-
-    A source keeps one citation number for the whole thread, but a later question can
-    pull a different passage from the same section or page. The stored snippet is the
-    first one found, so the evidence for this turn uses this turn's passage instead.
-    """
-    wanted = set(state.get("turn_source_ids", []))
-    passages = state.get("turn_passages", {})
-    return [
-        {**s, "snippet": passages.get(str(s["id"]), s["snippet"])}
-        for s in state.get("sources", [])
-        if s["id"] in wanted
+def _relevant_evidence(state: ResearchState, sources: list[Source]) -> list[Source]:
+    """Use the same evidence for the stop decision and the answer."""
+    terms = set(tokenize(f"{state.get('topic', '')} {state['question']}"))
+    matches = [
+        s for s in sources
+        if s["snippet"].strip() and (
+            s["id"] == state.get("semantic_source_id")
+            or not terms
+            or terms.intersection(tokenize(f"{s['title']} {s['snippet']}"))
+        )
     ]
+    return distinct_passages(matches)
+
+
+def _comparison_retry(ctx: PlanContext, state: ResearchState, registry: ToolRegistry) -> list[PlanStep]:
+    """Try the missing names on their own, then in context. Never repeat a lookup."""
+    tried = {(c["tool"], c["query"].casefold()) for c in state["tool_log"]}
+    steps = []
+    for tool in ("doc_search", "web_search", "wikipedia"):
+        if not registry.usable(tool) or tool in ctx.failed_tools:
+            continue
+        for gap in ctx.gaps:
+            other = next((s for s in state["comparison"] if s != gap), "")
+            for query in (gap, f"{gap} vs {other}", f"{gap} overview"):
+                key = tool, query.casefold()
+                if key not in tried:
+                    steps.append(PlanStep(tool=tool, query=query))
+                    tried.add(key)
+                    break
+    return steps[:ctx.max_steps]
 
 
 def _source_label(source: Source) -> str:
@@ -90,6 +94,8 @@ def _with_fallback(primary: Reasoner, backup: Reasoner, method: str, ctx):
 
 def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) -> Nodes:
     heuristic = reasoner if isinstance(reasoner, HeuristicReasoner) else HeuristicReasoner()
+    # The plain extractive summary, even when the main reasoner subclasses the heuristic.
+    extractive = HeuristicReasoner()
     judge = OllamaJudge(settings.ollama_model, settings.ollama_url) if settings.verify == "model" else None
 
     # ------------------------------------------------------------------ planner
@@ -106,7 +112,15 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             gaps=state.get("gaps", []),
             failed_tools=failed_tools,
             tool_descriptions=registry.describe(),
+            hybrid_search=registry.hybrid_search,
         )
+        comparison = state.get("comparison", []) if ctx.iteration else comparison_subjects(ctx.question, ctx.topic)
+        if comparison and ctx.iteration:
+            return {
+                "route": "research",
+                "plan": _comparison_retry(ctx, state, registry),
+                "rationale": "Look for evidence on " + ", ".join(ctx.gaps) + ".",
+            }
         decision, note = _with_fallback(reasoner, heuristic, "plan", ctx)
         if note:
             errors.append(note)
@@ -150,20 +164,20 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # Always search the local documents on the first round. A model sometimes plans one web
         # or Wikipedia search, and when that finds nothing relevant the local notes were never tried.
         topic = decision.topic or state.get("topic", "")
-        if (
-            route == "research"
-            and state.get("iteration", 0) == 0
-            and registry.usable("doc_search")
-            and not any(s["tool"] == "doc_search" for s in steps)
-        ):
-            query = _keywords(f"{topic} {state['question']}", limit=6) or state["question"]
-            steps.append({"tool": "doc_search", "query": query})
-            rationale += " (added a local document search)"
+        if route == "research" and not ctx.iteration and registry.usable("doc_search"):
+            local = [s["query"] for s in steps if s["tool"] == "doc_search"]
+            question = ctx.question.strip()
+            direct = ctx.hybrid_search and not comparison and not (ctx.topic and PRONOUN_PATTERN.search(question))
+            if not local or (direct and question not in local and len(steps) < ctx.max_steps):
+                query = question if direct else _keywords(f"{topic} {question}", limit=6) or question
+                steps.append({"tool": "doc_search", "query": query})
+                rationale += " (added a local document search)"
 
         return {
             "route": route,
             "rationale": rationale,
             "topic": topic,
+            "comparison": comparison,
             "plan": steps,
             "errors": errors,
             "turn": sum(1 for m in state.get("messages", []) if m["role"] == "user"),
@@ -172,9 +186,14 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
     # ------------------------------------------------------------------ researcher
     def researcher(state: ResearchState) -> ResearchState:
         sources: list[Source] = [dict(s) for s in state.get("sources", [])]
-        by_url = {s["url"]: s for s in sources}
+        by_url = {}
+        for source in sources:
+            # A saved thread may already have multiple IDs for one page. Older
+            # answers keep their numbers, and new searches reuse the first ID.
+            by_url.setdefault(source_key(source["url"]), source)
         next_id = max((s["id"] for s in sources), default=0) + 1
         turn_ids: list[int] = list(state.get("turn_source_ids", []))
+        semantic_id = state.get("semantic_source_id")
         passages: dict[str, str] = dict(state.get("turn_passages", {}))
         tool_log: list[ToolCall] = list(state.get("tool_log", []))
         errors: list[str] = list(state.get("errors", []))
@@ -211,7 +230,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
                 failures.append(f"{result.tool}('{result.query}') failed: {result.error}")
                 for alt in (a for a in FALLBACKS.get(result.tool, []) if registry.usable(a)):
                     alt_result = call(alt, fallback_for=result.tool)
-                    if alt_result.ok:
+                    if alt_result.ok and alt_result.items:
                         result = alt_result
                         break
             return result, calls, failures
@@ -235,7 +254,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
 
             for item in result.items:
                 url = item["url"] or f"{result.tool}:{item['title']}"
-                existing = by_url.get(url)
+                identity = source_key(url)
+                existing = by_url.get(identity)
                 if existing is None:
                     existing = {
                         "id": next_id,
@@ -248,11 +268,19 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
                     }
                     next_id += 1
                     sources.append(existing)
-                    by_url[url] = existing
+                    by_url[identity] = existing
                 if existing["id"] not in turn_ids:
                     turn_ids.append(existing["id"])
+                # A close match to an unrelated model-generated query says nothing
+                # about the user's question. Only trust a direct local search.
+                if (
+                    result.tool == "doc_search"
+                    and result.query == state["question"].strip()
+                    and item.get("best_semantic_match")
+                ):
+                    semantic_id = existing["id"]
                 key, passage = str(existing["id"]), item["snippet"]
-                if key not in passages:
+                if key not in passages or passages[key] in passage:
                     passages[key] = passage
                 elif passage and passage not in passages[key]:
                     passages[key] += " ... " + passage
@@ -260,6 +288,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         return {
             "sources": sources,
             "turn_source_ids": turn_ids,
+            "semantic_source_id": semantic_id,
             "turn_passages": passages,
             "tool_log": tool_log,
             "errors": errors,
@@ -269,19 +298,18 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
     # ------------------------------------------------------------------ evaluator
     def evaluator(state: ResearchState) -> ResearchState:
         iteration = state.get("iteration", 0) + 1
-        topic = state.get("topic", "")
-        terms = _subject_terms(topic, state["question"])
-        turn_sources = _turn_evidence(state)
-        # Count only sources that mention the subject. A search can return pages about
-        # something else, and counting those let the agent answer from unrelated evidence.
-        found = sum(1 for s in turn_sources if _mentions_subject(s, terms))
-        gaps = list(state.get("gaps", []))
-        if turn_sources and not found:
-            # Tell the next round what is missing: nothing so far is about the subject itself.
-            subject = topic or _keywords(state["question"], limit=4)
-            if subject and subject not in gaps:
-                gaps.append(subject)
-        needs_more = found == 0 or (gaps and found < ENOUGH_EVIDENCE)
+        turn_sources = turn_evidence(state)
+        if state.get("comparison"):
+            gaps = [s for s in state["comparison"] if not subject_sources(s, turn_sources)]
+            needs_more = bool(gaps)
+        else:
+            found = len(_relevant_evidence(state, turn_sources))
+            gaps = list(state.get("gaps", []))
+            if turn_sources and not found:
+                subject = state.get("topic") or _keywords(state["question"], limit=4)
+                if subject and subject not in gaps:
+                    gaps.append(subject)
+            needs_more = found == 0 or (gaps and found < ENOUGH_EVIDENCE)
         decision = "replan" if needs_more and iteration < settings.max_iterations else "respond"
         return {"iteration": iteration, "evaluation": decision, "gaps": gaps}
 
@@ -290,12 +318,15 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         sources = state.get("sources", [])
         errors = list(state.get("errors", []))
         route = state.get("route", "research")
+        comparison = state.get("comparison", []) if route == "research" else []
         if route == "answer":
             evidence = sources  # answering from memory: everything this thread has collected
+        elif comparison:
+            turn_sources = turn_evidence(state)
+            ids = {s["id"] for subject in comparison for s in subject_sources(subject, turn_sources)}
+            evidence = [s for s in turn_sources if s["id"] in ids]
         else:
-            # Leave out sources that never mention the subject, so no reasoner answers from them.
-            terms = _subject_terms(state.get("topic", ""), state["question"])
-            evidence = [s for s in _turn_evidence(state) if _mentions_subject(s, terms)]
+            evidence = _relevant_evidence(state, turn_evidence(state))
 
         ctx = AnswerContext(
             question=state["question"],
@@ -304,6 +335,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             route=route,
             evidence=evidence,
             errors=errors,
+            comparison=comparison,
+            semantic_source_id=state.get("semantic_source_id"),
         )
         if (route == "research" and not evidence) or (
             route == "answer"
@@ -313,7 +346,12 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             # answers instantly, and a model can't fill an empty evidence list from memory.
             text = heuristic.answer(ctx)
             return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
-        text, note = _with_fallback(reasoner, heuristic, "answer", ctx)
+        missing = state.get("gaps", []) if comparison else []
+        # With only one side, quote the evidence directly so a model cannot fill in the other.
+        if missing:
+            text, note = extractive.answer(ctx), None
+        else:
+            text, note = _with_fallback(reasoner, heuristic, "answer", ctx)
         if note:
             errors.append(note)
 
@@ -324,18 +362,24 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # A citation can point at a source that doesn't say what the sentence says, or at a
         # number no source has. Move each such citation to a source that does, or remove it.
         checks: list[dict] = []
+        verification_failed = False
         if settings.verify in {"lexical", "model"}:
             try:
                 text, checks = check_citations(text, valid, evidence, judge=judge)
-            except Exception as exc:  # a judge outage must not lose the answer
-                errors.append(f"citation check skipped ({type(exc).__name__}: {exc})")
-        # Numbers that match no retrieved source are made up. The check above already handled
-        # them; this covers the check being off or failing.
-        text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
+            except Exception as exc:
+                verification_failed = True
+                # Discard the entire draft, including any unverified uncited assertions.
+                text = extractive.answer(ctx)
+                errors.append(f"citation verification failed ({type(exc).__name__}: {exc})")
+                text, checks = check_citations(text, valid, evidence)
         removed = sum(1 for c in checks if c["action"] == "removed")
         deleted = sum(1 for c in checks if c["action"] == "deleted")
         if deleted and not text.strip():
             text = f"I couldn't find sources that support an answer to \"{state['question']}\"."
+        if missing:
+            text = f"I couldn't find evidence for {', '.join(missing)}, so the comparison is incomplete.\n\n" + text
+        # Also sanitize text inserted after checking, such as a question quoted in an abstention.
+        text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
         # Only sources the answer cites are listed. An answer with no citations gets no list,
         # because listing retrieved-but-unused pages would suggest they support the answer.
         listed = [valid[n] for n in sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})]
@@ -343,7 +387,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # skip the prompt's request to mention them. The heuristic reasoner already adds a note.
         tool_failures = [e for e in errors if " failed: " in e]
         if tool_failures and "worked around" not in text:
-            text += "\n\nNote: some lookups failed and were replaced by other tools:\n" + "\n".join(f"- {e}" for e in tool_failures)
+            text += "\n\nNote: some lookups failed during research:\n" + "\n".join(f"- {e}" for e in tool_failures)
         if removed:
             text += (
                 f"\n\nNote: {removed} sentence{'s' if removed > 1 else ''} cited a source that doesn't support "
@@ -354,6 +398,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
                 f"\n\nNote: I left out {deleted} sentence{'s' if deleted > 1 else ''} that the sources "
                 f"don't support."
             )
+        if verification_failed:
+            text += "\n\nNote: citation verification failed. I used the offline summary and checked citations by word and number overlap."
         if listed:
             text += "\n\nSources:\n" + "\n".join(f"[{s['id']}] {_source_label(s)}" for s in listed)
 

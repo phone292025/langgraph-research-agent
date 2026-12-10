@@ -1,0 +1,69 @@
+"""Stable source identities and the passages retrieved for the current question."""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import SplitResult, urlsplit
+
+from .state import ResearchState, Source
+
+
+def web_url_parts(url: str) -> SplitResult | None:
+    """A CLI citation needs a complete HTTP(S) URL, independent of the provider."""
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+            return None
+        return parts if parts.port != 0 else None
+    except ValueError:
+        return None  # Malformed port or IPv6 address.
+
+
+def source_key(url: str) -> str:
+    """Group ordinary web URL variants without rewriting the link shown to the user."""
+    parts = web_url_parts(url)
+    if parts is None:
+        return url
+    port = parts.port
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and (parts.scheme, port) not in {("http", 80), ("https", 443)}:
+        host += f":{port}"
+    # Keep order, repeated keys and encoding intact for application-specific queries.
+    query = "&".join(
+        pair for pair in parts.query.split("&")
+        if not re.match(r"^(?:utm_[^=]*|gclid|fbclid|msclkid)=", pair, re.I)
+    )
+    fragment = parts.fragment
+    # Keep PDF pages and client-side routes such as #/article/2 or #!item.
+    if not parts.path.lower().endswith(".pdf") and re.fullmatch(r"[\w.-]+", fragment):
+        fragment = ""
+    return parts._replace(netloc=host, path=parts.path or "/", query=query, fragment=fragment).geturl()
+
+
+def turn_evidence(state: ResearchState) -> list[Source]:
+    """Use current passages even when a citation number dates back to an earlier turn."""
+    wanted = set(state.get("turn_source_ids", []))
+    passages = state.get("turn_passages", {})
+    return [
+        {**s, "snippet": passages.get(str(s["id"]), s["snippet"])}
+        for s in state.get("sources", [])
+        if s["id"] in wanted
+    ]
+
+
+def distinct_passages(sources: list[Source]) -> list[Source]:
+    """Present copied web snippets once while preserving all URLs in thread memory."""
+    seen = set()
+    distinct = []
+    for source in sources:
+        if source["tool"] in {"web_search", "wikipedia"}:
+            text = " ".join(source["snippet"].casefold().split())
+            if text in seen:
+                continue
+            seen.add(text)
+        distinct.append(source)
+    return distinct

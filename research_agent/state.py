@@ -7,7 +7,7 @@ Two kinds of fields live here:
 * Per-turn scratch fields that ``new_turn_input`` resets for every new question:
   ``question``, ``route``, ``rationale``, ``plan``, ``iteration``,
   ``turn_source_ids``, ``turn_passages``, ``gaps``, ``errors``, ``tool_log``, ``evaluation``,
-  ``citation_checks``, ``answer``.
+  ``comparison``, ``semantic_source_id``, ``citation_checks``, ``answer``.
 
 Only ``messages`` has a reducer (``operator.add``), so nodes append to it.
 Every other field is overwritten by whatever a node returns.
@@ -63,6 +63,8 @@ class ResearchState(TypedDict, total=False):
     rationale: str
     plan: list[PlanStep]
     iteration: int
+    comparison: list[str]  # subjects resolved once, before the planner changes the topic
+    semantic_source_id: int | None  # best local embedding match for this question only
     turn_source_ids: list[int]
     turn_passages: dict[str, str]  # source id -> the passage this turn's searches returned
     gaps: list[str]
@@ -82,6 +84,8 @@ def new_turn_input(question: str) -> ResearchState:
         "rationale": "",
         "plan": [],
         "iteration": 0,
+        "comparison": [],
+        "semantic_source_id": None,
         "turn_source_ids": [],
         "turn_passages": {},
         "gaps": [],

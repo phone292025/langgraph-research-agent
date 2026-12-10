@@ -71,8 +71,8 @@ graph TD
 ```
 
 1. **Planner.** It reads the question, the conversation so far and the sources already found, then plans a round of tool calls. A plan is a list of `{tool, query}` steps. Only greetings and questions about the conversation itself (a recap, which sources were used) skip research. The first round always includes a local document search, even if the model didn't plan one.
-2. **Researcher.** It runs the round's steps through the tool registry at the same time, so a round takes as long as its slowest search. If a tool fails, it tries the next one in that tool's fallback order. Each new source gets a citation number, in plan order.
-3. **Evaluator.** It counts the sources this turn found that mention the subject, meaning they share at least one word with the topic or question. With none, or with fewer than 3 and some searches empty, it sends the question back to the planner and names the subject as a gap. It allows at most 2 rounds.
+2. **Researcher.** It runs the round's searches in parallel and assigns citation numbers in plan order. After a tool failure, it keeps trying fallbacks until one returns a nonempty passage or the options run out. An empty primary search goes to the evaluator as a gap.
+3. **Evaluator.** For comparisons it checks each subject separately. For other questions it counts passages that share words with the topic or question, plus the strongest qualifying embedding match from a direct local search. It retries when it has no evidence, or when some searches came up empty and fewer than three sources qualified. The default limit is two rounds.
 4. **Responder.** It writes the answer from the sources that mention the subject, then checks it sentence by sentence. With the local model writing answers, the same model judges whether the sources support each sentence, cited or not, and sentences no source supports are left out. With the offline reasoner, a cited source must contain at least 40% of the sentence's content words and every number in it. A citation that fails, or a number that matches no source, moves to a source that passes or is removed. The answer says how many sentences or citations it changed, and lists only the sources it cites.
 
 The planner and responder call a reasoner, not a model directly. `OllamaReasoner` uses a local model, and its plan is checked against a Pydantic schema. `HeuristicReasoner` uses rules and needs nothing installed. If a model call fails or returns an invalid plan, that step falls back to the heuristic.
@@ -81,7 +81,7 @@ The tools are:
 
 | Tool | Searches | Falls back to |
 | --- | --- | --- |
-| `web_search` | DuckDuckGo | `wikipedia`, then `doc_search` |
+| `web_search` | web search providers through `ddgs` | `wikipedia`, then `doc_search` |
 | `wikipedia` | the Wikipedia search API | `web_search`, then `doc_search` |
 | `doc_search` | local Markdown and PDF files, ranked with BM25 plus embeddings when the embedding model is pulled | nothing, since it runs locally |
 
@@ -164,7 +164,36 @@ python main.py --llm heuristic          # skip the model, even if Ollama is runn
 python demo.py                          # scripted demo
 ```
 
-Chat commands: `/sources`, `/history`, `/state`, `/threads`, `/thread <name>`, `/quit`.
+Chat commands include `/sources`, `/evidence`, `/history`, `/state`, `/threads`, `/thread <name>` and `/quit`.
+
+### Checking a citation
+
+After a research answer, type `/evidence 1` to read the passage behind [1]. Type `/evidence` to see everything retrieved or cited on the last turn, including unused results. These commands read the saved thread without running another search. You can quit, reopen the same thread and inspect its last answer.
+
+Tracking parameters and simple web page anchors share a citation number with the original page. The displayed link stays as first retrieved. Distinct article IDs, local headings and PDF pages keep separate numbers. For ordinary research questions, identical web snippets count once even when several sites publish them. You can still inspect each URL with `/evidence`. This check catches exact copies after normalizing case and whitespace. It cannot establish that two differently worded articles are independent.
+
+### Asking in your own words
+
+With hybrid retrieval, try "How can I keep the chat going after the program is closed and reopened?" The offline planner sends the full question to local search. The best embedding match above the similarity threshold can reach the answer even if it shares no keywords with the question. For that match the index keeps sections of up to 1,000 characters intact, so the sentence about resuming a thread survives passage selection.
+
+This exception applies only to a search for the actual question. A model's rewritten query can drift to another topic, so its results still need a word match. The graph clears the semantic match on every new turn.
+
+### Comparing two subjects
+
+Try these questions with the bundled documents. The second uses a made-up name to show what happens when a search covers only one side.
+
+```powershell
+python main.py --offline --llm heuristic --ask "Compare ERP and MES"
+python main.py --offline --llm heuristic --ask "Compare ERP and Zorblax"
+```
+
+For a two-way comparison, the evaluator checks each subject separately. Three ERP results still leave a gap if none mentions the other subject. The planner tries a new search for the missing side within the existing round limit. If a gap remains, the answer names it and quotes the side it could find. If neither side has evidence, the agent says so.
+
+This check recognizes common forms such as "A vs B", "compare A and B" and "the difference between A and B". It drops openers such as "When should I use", so "When should I use RAG versus finetuning?" compares RAG and finetuning. Each subject must be a name of at most four words, without commas, "and" or "or". Anything else gets an ordinary answer instead: "Compare the pros and cons of BM25" is a question about BM25, not about "pros" and "cons". The check looks for the subject's words in a passage or section heading. Alternate names can be missed, and a passing mention can still count.
+
+### When a model leaves out a citation
+
+With model verification enabled, the agent selects one or two passages that match the claim's words and numbers. It adds citations only if the verifier confirms that those passages support the claim on their own. A sentence can stay uncited if only the broader evidence passes the check. If the verifier fails, the agent discards the draft, gives an offline summary with word and number checks, and reports the fallback.
 
 ### Things to try
 
@@ -181,14 +210,17 @@ Chat commands: `/sources`, `/history`, `/state`, `/threads`, `/thread <name>`, `
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                              # 91 tests, about 4 seconds
+python -m pytest -q                              # 128 tests, about 5 seconds
 python -m eval.run_eval                          # behaviour eval: retrieval and conversation
+python -m eval.run_eval --end-to-end             # check the sources cited in final answers
 python -m eval.run_eval --llm ollama             # the same checks against the local model
 python -m eval.quality --llm ollama --verify off # answer-quality eval, judged by the local model
 python -m eval.quality --judge-only              # check the judge against 20 hand labels
 ```
 
 The tests cover routing, persistence across a restart, two windows on one thread, tool fallbacks and outages, offline mode, the round limit, off-topic sources, bad settings, the citation check, both evals and the Ollama client. They need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
+
+The `--end-to-end` option asks each retrieval question in a separate conversation. It checks whether the answer body cites the expected section. For unrelated questions it checks for an explicit abstention after a successful search. With the bundled notes, the heuristic reasoner and `nomic-embed-text`, answers cited the expected section for 15/15 keyword queries and 12/12 paraphrases, and abstained on 3/3 unrelated questions. This measures citation coverage. The separate quality eval checks whether sources support the claims.
 
 The behaviour eval in `eval/cases.json` scores retrieval and conversation separately, so a failure points at the step that caused it. Retrieval doesn't depend on the reasoner, so the table compares the two ranking modes:
 
@@ -217,8 +249,8 @@ The same 8B model writes the answers, runs the `model` check and judges the resu
 - The `model` citation check triples answer time, from about 12 to 35 seconds a question. `lexical` is free but catches little in model answers: it changed 33 citations in the quality eval, and the judge agreed with 9 of the changes.
 - The faithfulness numbers come from an 8B judge that also wrote the answers. A larger judge, checked against more human labels, would make them worth more.
 - Without `nomic-embed-text`, `doc_search` uses BM25 alone and finds half the paraphrased questions.
-- The evaluator's relevance check only looks for a shared word. It rejects a page about LangChain for a LangGraph question, but a page that mentions the subject in passing still counts.
-- Web results are search snippets, not full pages.
+- A passing mention can satisfy the word check. An embedding match can also be related to the question without answering it.
+- Web evidence comes from search snippets. The agent skips relative redirects and malformed URLs. It does not fetch full pages or check whether each link still opens.
 - The SQLite checkpointer suits one user. Concurrent users would need Postgres.
 
 ## Project layout
@@ -228,6 +260,7 @@ research_agent/
   config.py      settings from RA_* environment variables
   state.py       the graph state: thread memory and per-turn fields
   tools.py       web_search, wikipedia, doc_search and the ToolRegistry
+  evidence.py    source identity, current passages and duplicate web snippets
   reasoners.py   prompts, OllamaReasoner (local model) and HeuristicReasoner (offline)
   grounding.py   claim splitting, the citation check and the model judge
   embeddings.py  Ollama embeddings with an on-disk cache, for doc_search

@@ -11,7 +11,10 @@ import requests
 
 from research_agent.config import Settings
 from research_agent.embeddings import EmbeddingError, OllamaEmbedder, _normalize
+from research_agent.graph import ResearchAgent
+from research_agent.reasoners import PlanDecision, PlanStepModel
 from research_agent.tools import LocalDocIndex, ToolRegistry, make_embedder
+from tests.test_agent import ScriptedReasoner
 
 # Concept words the fake embedder recognises. Texts that share a concept get similar vectors.
 CONCEPTS = [
@@ -59,6 +62,51 @@ def test_bm25_alone_misses_a_paraphrase_that_embeddings_find(tmp_path):
     assert LocalDocIndex(kb).search(query, 3) == []
     hits = LocalDocIndex(kb, embedder=FakeEmbedder(), min_similarity=0.6).search(query, 3)
     assert hits[0]["url"].endswith("#checkpointers")
+
+
+def test_semantic_hit_with_no_shared_words_reaches_the_answer(monkeypatch, tmp_path):
+    monkeypatch.setattr("research_agent.tools.make_embedder", lambda _: (FakeEmbedder(), "fake"))
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    (kb / "locations.md").write_text(
+        "# Stock\n\n## WMS\n\nA warehouse management system runs receiving. "
+        "Workers scan incoming goods. Operators verify quantities. "
+        "The bin code identifies the exact storage location.",
+        encoding="utf-8",
+    )
+    settings = Settings(kb_dir=str(kb), offline=True, llm_mode="heuristic", db_path=str(tmp_path / "cp.sqlite"))
+    agent = ResearchAgent(settings)
+    try:
+        question = "Where is each pallet on the shelves?"
+        first = agent.ask("t", question)
+        assert first["tool_log"][0]["query"] == question
+        assert first["iteration"] == 1
+        assert "warehouse management" in first["answer"]
+        assert "exact storage location" in first["answer"]
+        assert f"[{first['semantic_source_id']}]" in first["answer"]
+        assert "#wms" in first["answer"]
+        second = agent.ask("t", "sourdough bread temperature")
+        assert second["semantic_source_id"] is None
+        assert "Sources:" not in second["answer"]
+    finally:
+        agent.checkpointer.conn.close()
+
+
+def test_semantic_hit_for_unrelated_model_query_is_not_evidence(monkeypatch, tmp_path):
+    monkeypatch.setattr("research_agent.tools.make_embedder", lambda _: (FakeEmbedder(), "fake"))
+    settings = Settings(kb_dir=write_docs(tmp_path), offline=True, max_iterations=1,
+                        db_path=str(tmp_path / "cp.sqlite"))
+    plan = PlanDecision(action="research", rationale="test", topic="sourdough",
+                        steps=[PlanStepModel(tool="doc_search", query="pallet shelves")])
+    agent = ResearchAgent(settings, reasoner=ScriptedReasoner([plan], []))
+    try:
+        state = agent.ask("t", "sourdough bread temperature")
+        assert state["turn_source_ids"]
+        assert state["semantic_source_id"] is None
+        assert "couldn't find" in state["answer"]
+        assert "#wms" not in state["answer"]
+    finally:
+        agent.checkpointer.conn.close()
 
 
 def test_keyword_hits_still_rank_first_with_embeddings_on(tmp_path):

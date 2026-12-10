@@ -48,6 +48,7 @@ class PlanContext:
     failed_tools: list[str]
     tool_descriptions: str
     max_steps: int = 5
+    hybrid_search: bool = False
 
 
 @dataclass
@@ -58,6 +59,8 @@ class AnswerContext:
     route: str
     evidence: list[Source]
     errors: list[str] = field(default_factory=list)
+    comparison: list[str] = field(default_factory=list)
+    semantic_source_id: int | None = None
 
 
 class Reasoner(Protocol):
@@ -149,6 +152,11 @@ def build_answer_prompt(ctx: AnswerContext) -> str:
         f"Conversation:\n{_format_history(ctx.history)}\n\n"
         f"<evidence>\n{_format_sources(ctx.evidence, with_snippets=True)}\n</evidence>\n\n"
     )
+    if ctx.comparison:
+        prompt += (
+            "Compare both subjects directly. Unless the user requests more detail, use one short bullet "
+            "per subject and one sentence explaining the key difference. Cite each sentence.\n\n"
+        )
     if ctx.errors:
         prompt += "Problems during research (mention briefly if they limit the answer):\n- " + "\n- ".join(ctx.errors) + "\n\n"
     return prompt + f"Latest question: {ctx.question}"
@@ -287,20 +295,93 @@ SUBJECT_PATTERNS = [
     re.compile(r"\b(?:about|on|research|explain|describe)\s+(?:an?\s+|the\s+)?(.+?)(?:\s+and\b|[?.,]|$)", re.I),
 ]
 COMPARE_PATTERNS = [
-    re.compile(r"\bcompare\s+(.+?)\s+(?:and|with|to|vs\.?|versus)\s+(.+?)(?:[?.]|$)", re.I),
-    # "How does LangGraph compare to a plain ReAct loop?"
-    re.compile(r"\b(\w[\w.-]*)\s+compare[sd]?\s+(?:to|with)\s+(?:an?\s+|the\s+)?(?:plain\s+|simple\s+)?(.+?)(?:[?.]|$)", re.I),
-    re.compile(r"^(?:.*?\b)?(\w[\w\s.-]*?)\s+(?:vs\.?|versus)\s+(\w[\w\s.-]*?)(?:[?.]|$)", re.I),
+    re.compile(r"\b(?:compare|differences? between)\s+(.+?)\s+(?:and|with|to|vs\.?|versus)\s+(.+)$", re.I),
+    re.compile(r"^(?:how do(?:es)?\s+)?(.+?)\s+compare[sd]?\s+(?:to|with)\s+(.+)$", re.I),
+    re.compile(r"^(.+?)\s+(?:vs\.?|versus)\s+(.+)$", re.I),
 ]
 
 
+# "When should I use RAG versus finetuning?" asks about RAG, not "When should I use RAG".
+COMPARE_OPENER = re.compile(
+    r"^(?:(?:which|what)(?:'s| is| one is)? better[,:]?\s+"
+    r"|(?:(?:when|why|where|how)\s+)?(?:should|would|could|can|do|must)\s+(?:i|we|you|one)\s+"
+    r"|is it better to\s+)"
+    r"(?:use|pick|choose|go with|prefer|select|adopt|start with)?\s*",
+    re.I,
+)
+# "the pros and cons of BM25" lists aspects of one subject, not two subjects.
+ASPECT_WORDS = frozenset(
+    "pros cons advantages disadvantages benefits drawbacks strengths weaknesses tradeoffs similarities differences".split()
+)
+FRAMING_WORDS = ASPECT_WORDS | {"compare", "compared", "comparison", "versus", "vs"}
+MAX_SUBJECT_WORDS = 4
+
+
+def comparison_subjects(question: str, topic: str) -> list[str]:
+    """Recognize two short named subjects, resolving 'it' against the previous topic.
+
+    Returns [] for anything else, so an ordinary question is never answered as a comparison
+    with a made-up missing side.
+    """
+    for pattern in COMPARE_PATTERNS:
+        match = pattern.search(question.strip().rstrip("?.!"))
+        if match:
+            subjects = []
+            for side in match.groups():
+                side = re.sub(r"\[\d+\]", "", side).strip()
+                # "ERP vs MES for manufacturing" names a use case after the second subject.
+                if subjects:
+                    side = re.split(r"\s+(?:for|in terms of|when|on the basis of)\s+", side, maxsplit=1, flags=re.I)[0]
+                else:
+                    side = COMPARE_OPENER.sub("", side)
+                side = re.sub(r"^(?:an? |the )?(?:plain |simple )?", "", side.strip(), flags=re.I)
+                if PRONOUN_PATTERN.fullmatch(side):
+                    side = topic
+                words = tokenize(side, stemmed=False)
+                # A clause or a list, not a name: "BM25 or embeddings, BM25", "pros".
+                if (
+                    not words
+                    or len(words) > MAX_SUBJECT_WORDS
+                    or re.search(r"[,;:]|\b(?:or|and)\b", side, re.I)
+                    or ASPECT_WORDS.intersection(words)
+                ):
+                    return []
+                subjects.append(side)
+            return subjects
+    return []
+
+
+def subject_sources(subject: str, sources: list[Source]) -> list[Source]:
+    """Prefer a dedicated section. A shared document title alone can't cover both sides."""
+    terms = set(tokenize(subject))
+    dedicated, mentions = [], []
+    for source in sources:
+        if not source["snippet"].strip():
+            continue
+        title = source["title"]
+        if source["tool"] == "doc_search":
+            title = title.rsplit(": ", 1)[-1]
+        heading = set(tokenize(title))
+        if terms <= heading:
+            dedicated.append(source)
+        elif terms <= heading | set(tokenize(source["snippet"])):
+            mentions.append(source)
+    return dedicated + mentions
+
+
 def _keywords(text: str, limit: int = 8) -> str:
+    """Search words from a question, minus words that frame it, such as "compare" or "pros".
+
+    BM25 needs half the query's words to match, so framing words that no document
+    contains would hide the one word that names the subject.
+    """
     seen, out = set(), []
     for t in tokenize(text, stemmed=False):
         if t not in seen:
             seen.add(t)
             out.append(t)
-    return " ".join(out[:limit])
+    content = [t for t in out if t not in FRAMING_WORDS]
+    return " ".join((content or out)[:limit])
 
 
 def _first_sentences(text: str, n: int = 2) -> str:
@@ -382,12 +463,7 @@ class HeuristicReasoner:
         is_followup = resolved != q
         topic = ctx.topic if (is_followup and ctx.topic) else self._subject(q)
 
-        subjects: list[str] = []
-        for pat in COMPARE_PATTERNS:
-            m = pat.search(resolved)
-            if m:
-                subjects = [m.group(1).strip(), m.group(2).strip()]
-                break
+        subjects = comparison_subjects(q, ctx.topic)
 
         steps: list[PlanStepModel] = []
         if subjects:
@@ -396,7 +472,8 @@ class HeuristicReasoner:
                 steps.append(PlanStepModel(tool="doc_search", query=s))
             steps.append(PlanStepModel(tool="web_search", query=resolved))
         else:
-            steps.append(PlanStepModel(tool="doc_search", query=_keywords(resolved)))
+            # Stripping words can change the meaning of the query sent to the embedder.
+            steps.append(PlanStepModel(tool="doc_search", query=resolved if ctx.hybrid_search else _keywords(resolved)))
             steps.append(PlanStepModel(tool="web_search", query=resolved))
             if DEFINITION_PATTERN.search(q) and not is_followup:
                 steps.append(PlanStepModel(tool="wikipedia", query=self._subject(q)))
@@ -424,19 +501,41 @@ class HeuristicReasoner:
                 msg += " Problems during research:\n" + "\n".join(f"- {e}" for e in ctx.errors)
             return msg + "\nTry rephrasing the question or check your network connection."
 
+        lines = self._comparison_lines(ctx) if ctx.comparison else self._summary_lines(ctx)
+        if ctx.errors:
+            lines += ["", "Note: some steps failed and I worked around them:"] + [f"- {e}" for e in ctx.errors]
+        lines += ["", "(Offline heuristic mode: this is an extractive summary. Run Ollama with a model for a written answer.)"]
+        return "\n".join(lines)
+
+    def _comparison_lines(self, ctx: AnswerContext) -> list[str]:
+        lines = []
+        for subject in ctx.comparison:
+            matches = subject_sources(subject, ctx.evidence)
+            if matches:
+                source = matches[0]
+                passage = _relevant_sentences(source["snippet"], set(tokenize(subject)))
+                lines.append(f"- **{subject}**: {passage or source['snippet']} [{source['id']}]")
+        return lines
+
+    def _summary_lines(self, ctx: AnswerContext) -> list[str]:
         # Rank sources by how many question terms (plus topic terms) their title and best
         # sentences share. The title counts because a section heading such as "Evaluating RAG"
         # is often the only place the question's words appear. Ties keep retrieval order.
         q_terms = set(tokenize(ctx.question)) | set(tokenize(ctx.topic))
         ranked = []
         for rank, s in enumerate(ctx.evidence):
-            passage = _relevant_sentences(s["snippet"], q_terms)
+            semantic = s["id"] == ctx.semantic_source_id
+            passage = s["snippet"] if semantic else _relevant_sentences(s["snippet"], q_terms)
             overlap = len((set(tokenize(passage)) | set(tokenize(s["title"]))) & q_terms)
-            if overlap:
-                ranked.append((overlap, rank, s["id"], passage))
+            # The evaluator also admits the best semantic match for a paraphrase.
+            # Keep it even when a weaker keyword match has nonzero overlap.
+            ranked.append((overlap, rank, s["id"], passage or _first_sentences(s["snippet"])))
         ranked.sort(key=lambda r: (-r[0], r[1]))
-        if not ranked:  # nothing overlaps; fall back to the first sources as-is
-            ranked = [(0, rank, s["id"], _first_sentences(s["snippet"])) for rank, s in enumerate(ctx.evidence)]
+        # Reserve a slot even when six keyword matches would crowd it out.
+        for i, row in enumerate(ranked[6:], start=6):
+            if row[2] == ctx.semantic_source_id:
+                ranked.insert(5, ranked.pop(i))
+                break
 
         lines = [f"Here's what I found on \"{ctx.question}\":", ""]
         seen_text = set()
@@ -444,10 +543,7 @@ class HeuristicReasoner:
             if passage and passage not in seen_text:
                 seen_text.add(passage)
                 lines.append(f"- {passage} [{sid}]")
-        if ctx.errors:
-            lines += ["", "Note: some steps failed and I worked around them:"] + [f"- {e}" for e in ctx.errors]
-        lines += ["", "(Offline heuristic mode: this is an extractive summary. Run Ollama with a model for a written answer.)"]
-        return "\n".join(lines)
+        return lines
 
     def _answer_from_memory(self, ctx: AnswerContext) -> str:
         q = ctx.question.lower()

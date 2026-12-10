@@ -7,7 +7,7 @@ import json
 import pytest
 
 from eval import quality
-from eval.run_eval import eval_retrieval
+from eval.run_eval import eval_answer_sources, eval_retrieval
 from research_agent.config import Settings
 from research_agent.graph import ResearchAgent, open_checkpointer
 from research_agent.grounding import SupportVerdict, RelevanceVerdict
@@ -62,6 +62,28 @@ def test_a_failed_search_never_passes_a_no_match_case(tmp_path):
     scores, failures = eval_retrieval([{"query": "sourdough starter", "expect_none": True}], ToolRegistry(broken), False)
     assert scores["none"] == [0, 1]
     assert "error" in failures[0]
+
+
+def test_answer_eval_requires_a_citation_in_the_body(settings):
+    cases = [{"query": "What is LangGraph?", "expect_doc": "langgraph.md#what-langgraph-is"}] * 2
+    answers = ["LangGraph is a library.\n\nSources:\n[1] Notes", "LangGraph is a library [1]."]
+    agent = ResearchAgent(settings, reasoner=ScriptedReasoner([], answers))
+    try:
+        scores, failures = eval_answer_sources(cases, agent, False)
+        assert scores == {"keyword": [1, 2]}
+        assert len(failures) == 1
+    finally:
+        agent.checkpointer.conn.close()
+
+
+def test_answer_eval_does_not_credit_an_outage_as_abstention(settings):
+    agent = ResearchAgent(settings.with_overrides(fail_tools=frozenset({"doc_search"})))
+    try:
+        scores, failures = eval_answer_sources([{"query": "sourdough bread", "expect_none": True}], agent, False)
+        assert scores == {"abstention": [0, 1]}
+        assert "unavailable" in failures[0]
+    finally:
+        agent.checkpointer.conn.close()
 
 
 def test_judge_only_fails_without_a_judge(monkeypatch):

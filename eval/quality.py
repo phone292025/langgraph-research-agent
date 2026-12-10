@@ -43,7 +43,7 @@ from pathlib import Path
 from research_agent.config import PROJECT_ROOT, load_settings
 from research_agent.graph import ResearchAgent, open_checkpointer
 from research_agent.grounding import ABSTENTION, OllamaJudge, is_assertion, lexical_support, split_sentences
-from research_agent.nodes import _turn_evidence
+from research_agent.evidence import turn_evidence
 from research_agent.reasoners import OllamaReasoner
 
 HERE = Path(__file__).parent
@@ -83,7 +83,7 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
     seconds = time.perf_counter() - start
     by_id = {s["id"]: s for s in state.get("sources", [])}
     # Judge against the passages this turn retrieved, as the responder saw them.
-    evidence = _turn_evidence(state)
+    evidence = turn_evidence(state)
     by_id.update({s["id"]: s for s in evidence})
     answer = state.get("answer", "")
     sentences = split_sentences(answer)

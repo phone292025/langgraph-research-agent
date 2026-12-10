@@ -9,7 +9,7 @@ The tool calling mechanism is deliberately plain:
 
 Tools:
 
-* ``web_search``  DuckDuckGo text search through the ``ddgs`` package.
+* ``web_search``  Web text search through the ``ddgs`` package.
 * ``wikipedia``   Wikipedia search plus intro extracts through the public MediaWiki API.
 * ``doc_search``  BM25 keyword retrieval over the Markdown, text and PDF files in
   ``knowledge_base/`` and any extra paths in ``RA_EXTRA_DOCS``.
@@ -29,6 +29,7 @@ import requests
 
 from .config import Settings
 from .embeddings import EmbeddingError, OllamaEmbedder, cosine, embedder_available
+from .evidence import web_url_parts
 
 USER_AGENT = "langgraph-research-assistant/0.1 (educational project)"
 HTTP_TIMEOUT = 10  # seconds
@@ -112,15 +113,18 @@ def make_web_search(max_results: int) -> Callable[[str], list[dict]]:
             raise ToolError(f"web search failed: {type(exc).__name__}: {exc}") from exc
         # Search snippets often start with a date like "Apr 14, 2026 · ". Drop it.
         date_prefix = re.compile(r"^\s*[A-Z][a-z]{2} \d{1,2}, \d{4}\s*[·\-]\s*")
-        return [
+        results = [
             {
                 "title": _clean(h.get("title", ""), limit=120),
                 "url": h.get("href", ""),
-                "snippet": _clean(date_prefix.sub("", h.get("body", ""))),
+                "snippet": _clean(date_prefix.sub("", h.get("body") or "")),
             }
             for h in hits
-            if h.get("href")
+            if web_url_parts(h.get("href", ""))
         ]
+        if hits and not results:
+            raise ToolError("web search returned no usable absolute links")
+        return results
 
     return web_search
 
@@ -159,7 +163,7 @@ def make_wikipedia(max_results: int) -> Callable[[str], list[dict]]:
         return [
             {"title": p.get("title", ""), "url": p.get("fullurl", ""), "snippet": _clean(p.get("extract", ""))}
             for p in pages
-            if p.get("extract")
+            if p.get("extract") and web_url_parts(p.get("fullurl", ""))
         ]
 
     return wikipedia
@@ -225,6 +229,7 @@ class LocalDocIndex:
     PDF_PASSAGE_WORDS = 180
     RRF_K = 60  # the usual constant for reciprocal rank fusion
     SEMANTIC_CANDIDATES = 20
+    SEMANTIC_PASSAGE_LIMIT = 1000
 
     def __init__(
         self,
@@ -417,11 +422,19 @@ class LocalDocIndex:
                     fused[i] = fused.get(i, 0.0) + 1.0 / (self.RRF_K + rank + 1)
             ranked = sorted(fused, key=lambda i: fused[i], reverse=True)
         results, seen_urls = [], set()
-        for c in (self.chunks[i] for i in ranked):
+        for i in ranked:
+            c = self.chunks[i]
             if c.url in seen_urls:  # one passage per page or section
                 continue
             seen_urls.add(c.url)
-            results.append({"title": c.title, "url": c.url, "snippet": _best_passage(c.text, q_terms)})
+            item: dict = {"title": c.title, "url": c.url, "snippet": _best_passage(c.text, q_terms)}
+            if semantic and i == semantic[0]:
+                item["best_semantic_match"] = True
+                # The embedding describes the entire chunk. A three-sentence
+                # keyword window can omit the answer to a paraphrased question.
+                if len(c.text) <= self.SEMANTIC_PASSAGE_LIMIT:
+                    item["snippet"] = _clean(c.text, limit=self.SEMANTIC_PASSAGE_LIMIT)
+            results.append(item)
             if len(results) == k:
                 break
         return results
@@ -458,7 +471,7 @@ class ToolRegistry:
         self.register(
             Tool(
                 name="web_search",
-                description="Search the public web (DuckDuckGo). Best for recent news, products, blog posts and broad questions.",
+                description="Search the public web. Best for recent news, products, blog posts and broad questions.",
                 fn=make_web_search(settings.max_results),
                 needs_network=True,
             )
@@ -483,6 +496,10 @@ class ToolRegistry:
                 needs_network=False,
             )
         )
+
+    @property
+    def hybrid_search(self) -> bool:
+        return self._index.mode == "hybrid"
 
     @property
     def docs_summary(self) -> str:
@@ -524,7 +541,9 @@ class ToolRegistry:
         if tool.needs_network and self.settings.offline:
             return ToolResult(name, query, ok=False, error=f"{name} needs the network but offline mode is on")
         try:
-            items = tool.fn(query)
+            # A page title alone gives the responder no passage to verify. Let
+            # the researcher continue down the fallback chain in that case.
+            items = [item for item in tool.fn(query) if (item.get("snippet") or "").strip()]
         except ToolError as exc:
             return ToolResult(name, query, ok=False, error=str(exc))
         except Exception as exc:  # last line of defence: report any bug instead of crashing the graph

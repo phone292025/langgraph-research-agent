@@ -4,7 +4,7 @@
     python main.py --thread demo         # resume (or start) the thread named "demo"
     python main.py --thread demo --ask "What is LangGraph?"   # one question, then exit
 
-Inside the chat: /sources, /history, /state, /threads, /thread <name>, /help, /quit
+Inside the chat: /sources, /evidence [number], /history, /state, /threads, /thread <name>, /help, /quit
 """
 
 from __future__ import annotations
@@ -14,7 +14,9 @@ import sys
 import textwrap
 
 from .config import load_settings
+from .evidence import turn_evidence
 from .graph import ResearchAgent
+from .grounding import split_claims
 
 DIM, BOLD, CYAN, YELLOW, RED, GREEN, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m", "\033[0m"
 
@@ -46,13 +48,15 @@ def print_event(node: str, update: dict) -> None:
     elif node == "evaluator":
         decision = update.get("evaluation")
         color = YELLOW if decision == "replan" else GREEN
-        print(f"{tag} round {update.get('iteration')} -> {color}{decision}{RESET}")
+        gaps = update.get("gaps", [])
+        missing = f"  gaps: {gaps}" if gaps else ""
+        print(f"{tag} round {update.get('iteration')} -> {color}{decision}{RESET}{missing}")
     elif node == "responder":
         checks = update.get("citation_checks", [])
         if not checks:
             print(f"{tag} answer written")
             return
-        counts = {a: sum(1 for c in checks if c["action"] == a) for a in ("moved", "dropped", "removed", "deleted")}
+        counts = {a: sum(1 for c in checks if c["action"] == a) for a in ("added", "moved", "dropped", "removed", "deleted")}
         summary = ", ".join(f"{n} {a}" for a, n in counts.items() if n)
         print(f"{tag} answer written; citation check: {summary}")
         for c in checks:
@@ -84,6 +88,35 @@ def show_sources(state: dict) -> None:
         print(f"[{s['id']}] (turn {s['turn']}, {s['tool']}) {s['title']}\n     {s['url']}")
 
 
+def show_evidence(state: dict, arg: str = "") -> None:
+    """Show the passages behind the last answer, without starting another turn."""
+    arg = arg.strip()
+    if arg and (not arg.isascii() or not arg.isdigit() or len(arg) > 10 or int(arg) < 1):
+        print("Usage: /evidence or /evidence 2")
+        return
+    if state.get("route") != "research":
+        print("The last turn has no research passages. Use /sources for the thread's source list.")
+        return
+    cited = {n for claim in split_claims(state.get("answer", "")) for n in claim.cited}
+    current = {s["id"]: s for s in turn_evidence(state)}
+    visible = {s["id"]: s for s in state.get("sources", []) if s["id"] in cited}
+    visible.update(current)
+    selected = int(arg) if arg else None
+    if selected is not None and selected not in visible:
+        print(f"Source [{arg}] was neither retrieved nor cited on the last turn.")
+        return
+    if not visible:
+        print("No passages found on the last turn.")
+        return
+    numbers = [selected] if selected is not None else sorted(visible)
+    for number in numbers:
+        source = visible[number]
+        label = "cited" if number in cited else "retrieved, uncited"
+        if number not in current:
+            label += ", earlier turn"
+        print(f"[{number}] {source['title']} ({label})\n    {source['url']}\n    {source['snippet']}")
+
+
 def show_history(state: dict) -> None:
     msgs = state.get("messages", [])
     if not msgs:
@@ -103,6 +136,7 @@ def show_state(state: dict) -> None:
 
 HELP = """Commands:
   /sources        every source collected in this thread, with citation numbers
+  /evidence [n]   passages retrieved or cited last turn, optionally just source n
   /history        the conversation stored for this thread
   /state          the raw graph state fields (topic, iteration, errors, ...)
   /threads        thread ids saved in the checkpoint database
@@ -160,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             elif cmd == "/sources":
                 show_sources(state)
+            elif cmd == "/evidence":
+                show_evidence(state, arg)
             elif cmd == "/history":
                 show_history(state)
             elif cmd == "/state":
