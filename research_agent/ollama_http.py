@@ -7,7 +7,8 @@ it falls back to IPv4. A turn makes 10 to 15 calls to Ollama, which once added a
 shared session keeps connections open, so with any address only a new connection
 pays the setup cost.
 
-The researcher embeds queries from several threads at once. requests' connection pool is thread-safe, and the default pool keeps up
+The researcher embeds queries and the citation check judges sentences from several
+threads at once. requests' connection pool is thread-safe, and the default pool keeps up
 to 10 connections per host, more than those threads use.
 """
 

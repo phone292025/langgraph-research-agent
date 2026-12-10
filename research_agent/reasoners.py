@@ -240,8 +240,10 @@ class OllamaReasoner:
             body["think"] = False  # reasoning models like Qwen3 answer much faster without a thinking pass
         try:
             resp = SESSION.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
-            if resp.status_code == 400 and "think" in resp.text.lower() and self._think_supported:
+            if resp.status_code == 400 and "think" in resp.text.lower() and "think" in body:
                 # Models without a thinking mode reject the flag. Remember that and retry once.
+                # Check this request's body, not the shared flag: with parallel judge calls,
+                # another thread may already have cleared the flag after this request was sent.
                 self._think_supported = False
                 return self.chat(system, prompt, fmt, temperature)
             resp.raise_for_status()

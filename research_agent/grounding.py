@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
 
@@ -118,6 +119,8 @@ SUPPORT_THRESHOLD = 0.4
 # Moving a citation says a source the model never chose backs the sentence, so it needs the
 # bar every supported claim in that set cleared. Two shared words out of five is not enough.
 MOVE_THRESHOLD = 0.5
+# Judge calls in flight at once. A server with fewer parallel slots queues the rest.
+JUDGE_WORKERS = 4
 
 
 # A number standing alone: "25", "1,000", "0.6". Digits inside names such as qwen3 or 8b are
@@ -216,12 +219,8 @@ def check_citations(
     body = answer_body(answer)
     tail = answer[len(body):]
     body = normalize_citations(body)
-    out, checks, cursor = [], [], 0
-    for claim in split_sentences(body):
-        pos = body.find(claim.raw, cursor)
-        if pos < 0:
-            continue
-        end = pos + len(claim.raw)
+
+    def decide(claim: Claim) -> tuple[list[int], dict[int, float], str, str | None, list[int]]:
         known = [i for i in claim.cited if i in sources]
         scores = {i: round(lexical_support(claim.text, [sources[i]]), 2) for i in known}
         reason, action, new_ids = "", None, known
@@ -256,7 +255,28 @@ def check_citations(
                     action, new_ids = ("removed" if judge is None else "deleted"), []
             elif len(keep) < len(claim.cited):
                 action = "dropped"
+        return known, scores, reason, action, new_ids
 
+    # Place each sentence in the answer first. A sentence that can't be found is left as it
+    # is, so it gets no verdict and a judge error on it can't discard the draft.
+    placed, cursor = [], 0
+    for claim in split_sentences(body):
+        pos = body.find(claim.raw, cursor)
+        if pos >= 0:
+            placed.append((claim, pos))
+            cursor = pos + len(claim.raw)
+    claims = [claim for claim, _ in placed]
+    # Each sentence's verdict is independent. An Ollama server that serves requests in
+    # parallel (two on an 8 GB laptop GPU) finishes them sooner when they arrive together.
+    if judge is not None and len(claims) > 1:
+        with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as pool:
+            decisions = list(pool.map(decide, claims))
+    else:
+        decisions = [decide(c) for c in claims]
+
+    out, checks, cursor = [], [], 0
+    for (claim, pos), (known, scores, reason, action, new_ids) in zip(placed, decisions):
+        end = pos + len(claim.raw)
         if action == "deleted":
             # A sentence that filled its line takes the line break with it.
             line_start = body.rfind("\n", 0, pos) + 1

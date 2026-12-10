@@ -178,6 +178,50 @@ def test_model_can_cite_two_complementary_passages_for_a_comparison():
     assert checks[0]["kept"] == [1, 2]
 
 
+def test_judge_checks_sentences_in_parallel_and_keeps_their_order():
+    import threading
+    import time
+
+    class SlowJudge(WindJudge):
+        def __init__(self):
+            super().__init__()
+            self.active = self.peak = 0
+            self.lock = threading.Lock()
+
+        def supports(self, claim, sources):
+            with self.lock:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            # The first sentence answers last, so the output order can't come from finish order.
+            time.sleep(0.2 if "SqliteSaver" in claim else 0.05)
+            with self.lock:
+                self.active -= 1
+            return super().supports(claim, sources)
+
+    judge = SlowJudge()
+    text = (
+        "SqliteSaver writes snapshots to a SQLite file [1]. "
+        "LangGraph runs exclusively on wind turbines [1]. "
+        "The recursion limit is 25 by default [2]."
+    )
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=judge)
+    assert judge.peak > 1
+    assert new == "SqliteSaver writes snapshots to a SQLite file [1]. The recursion limit is 25 by default [2]."
+    assert [c["action"] for c in checks] == ["deleted"]
+
+def test_judge_is_not_asked_about_a_sentence_the_check_cannot_place():
+    # Normalizing "... [1]" twice changes the sentence text, so it can't be found in the answer.
+    # The sequential check skipped it. A judge error on it must not discard the whole draft.
+    class Judge(WindJudge):
+        def supports(self, claim, sources):
+            if "continues" in claim:
+                raise ValueError("judge failed")
+            return super().supports(claim, sources)
+
+    text = "Research continues... [1] SqliteSaver writes snapshots to a SQLite file [1]."
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=Judge())
+    assert "SqliteSaver writes snapshots" in new
+
 def test_an_invented_citation_number_fails_like_an_unsupported_one():
     new, checks = check_citations("LangGraph runs exclusively on wind turbines [999].", SOURCES, list(SOURCES.values()))
     assert new == "LangGraph runs exclusively on wind turbines."

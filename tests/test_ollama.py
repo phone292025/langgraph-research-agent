@@ -123,6 +123,24 @@ def test_model_without_thinking_mode_is_retried_without_the_flag(fake):
     assert "think" in server.posts[0] and "think" not in server.posts[1]
 
 
+def test_parallel_calls_to_a_model_without_thinking_mode_both_retry(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    both_sent = threading.Barrier(2, timeout=5)
+
+    def post(url, json=None, timeout=None):
+        if "think" in json:
+            both_sent.wait()  # both requests carry the flag before either learns it fails
+            return FakeResponse(400, {"error": "think value not supported"})
+        return chat_reply("ok")
+
+    monkeypatch.setattr(SESSION, "post", post)
+    model = OllamaReasoner("llama3.2:3b", "http://x")
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda _: model.chat("s", "p", None, 0.0), range(2)))
+    assert replies == ["ok", "ok"]
+
 def test_unreachable_server_or_missing_model_is_reported(monkeypatch, fake):
     fake([], models=("llama3.1:latest",))
     ok, reason = OllamaReasoner.available("qwen3:8b", "http://x")
