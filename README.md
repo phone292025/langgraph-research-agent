@@ -237,16 +237,16 @@ The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about
 
 | Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
 | --- | --- | --- | --- | --- |
-| Offline heuristic, `lexical` | 111/111 | 111/111 | 40/40 | 2.3 s |
-| `qwen3:8b`, `off` | 146/155 | 124/138 | 26/41 | 12.0 s |
-| `qwen3:8b`, `lexical` | 135/140 | 146/166 | 27/41 | 12.2 s |
-| `qwen3:8b`, `model` (the `auto` default) | 145/145 | 134/134 | 40/40 | 35.2 s |
+| Offline heuristic, `lexical` | 113/113 | 151/151 | 40/40 | 2.3 s |
+| `qwen3:8b`, `off` | 154/160 | 146/179 | 30/44 | 12.7 s |
+| `qwen3:8b`, `lexical` | 128/130 | 160/193 | 31/44 | 12.6 s |
+| `qwen3:8b`, `model` (the `auto` default) | 225/225 | 60/61 | 40/41 | 34.9 s |
 
-The same 8B model writes the answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
+The same 8B model writes the answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check added citations where one or two passages supported the claim. Its one unfaithful answer is about sourdough bread: the model asked the user to provide sources instead of saying it found none. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
 
 ## Known limitations
 
-- The `model` citation check triples answer time, from about 12 to 35 seconds a question. `lexical` is free but catches little in model answers: it changed 33 citations in the quality eval, and the judge agreed with 9 of the changes.
+- The `model` citation check triples answer time, from about 12 to 35 seconds a question. `lexical` is free but catches little in model answers: it changed 25 citations in the quality eval, and the judge agreed with 8 of the changes.
 - The faithfulness numbers come from an 8B judge that also wrote the answers. A larger judge, checked against more human labels, would make them worth more.
 - Without `nomic-embed-text`, `doc_search` uses BM25 alone and finds half the paraphrased questions.
 - A passing mention can satisfy the word check. An embedding match can also be related to the question without answering it.
