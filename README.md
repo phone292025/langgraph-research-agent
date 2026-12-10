@@ -131,7 +131,7 @@ python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 
 With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embedding similarity, and merges the two rankings with reciprocal rank fusion. The first search embeds every chunk and caches the vectors in `data/embeddings/`; for the 535-page book that took about 4 minutes once. Without the model, `doc_search` uses BM25 alone.
 
-`qwen3:8b` is about 5 GB and fits a GPU with 8 GB of memory. On a laptop RTX 5070, a research turn takes 10 to 21 seconds once the model is loaded. The first call of a session loads the model, which took 79 seconds. On a smaller machine, try `RA_OLLAMA_MODEL=qwen3:4b` or `llama3.2:3b`.
+`qwen3:8b` is about 5 GB and fits a GPU with 8 GB of memory. On a laptop RTX 5070, with the model loaded, a research turn averaged 4.5 seconds without the citation check and 8.4 seconds with it, over the 44 quality-eval questions. The first call of a session loads the model, which took 79 seconds. On a smaller machine, try `RA_OLLAMA_MODEL=qwen3:4b` or `llama3.2:3b`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -143,7 +143,7 @@ With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embeddi
 | `RA_FAIL_TOOLS` | unset | Comma-separated tool names that fail on purpose, for demos |
 | `RA_MAX_ITERATIONS` | `2` | Research rounds per question, at least 1 |
 | `RA_MAX_RESULTS` | `3` | Results each tool returns per call, at least 1 |
-| `RA_VERIFY` | `auto` | How answers are checked against sources: `model` (the local model judges each sentence, about three times the answer time), `lexical` (shared words and numbers), `off`, or `auto` (`model` when the local model writes the answer, else `lexical`) |
+| `RA_VERIFY` | `auto` | How answers are checked against sources: `model` (the local model judges each sentence, 8.4 instead of 4.5 seconds a question), `lexical` (shared words and numbers), `off`, or `auto` (`model` when the local model writes the answer, else `lexical`) |
 | `RA_RETRIEVAL` | `auto` | `doc_search` ranking: `auto` (embeddings when the model is pulled), `hybrid` or `bm25` |
 | `RA_EMBED_MODEL` | `nomic-embed-text` | Ollama embedding model for `doc_search` |
 | `RA_MIN_SIMILARITY` | `0.6` | Embedding matches below this cosine similarity are ignored |
@@ -210,7 +210,7 @@ With model verification enabled, the agent selects one or two passages that matc
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                              # 128 tests, about 5 seconds
+python -m pytest -q                              # 132 tests, about 5 seconds
 python -m eval.run_eval                          # behaviour eval: retrieval and conversation
 python -m eval.run_eval --end-to-end             # check the sources cited in final answers
 python -m eval.run_eval --llm ollama             # the same checks against the local model
@@ -237,16 +237,16 @@ The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about
 
 | Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
 | --- | --- | --- | --- | --- |
-| Offline heuristic, `lexical` | 113/113 | 151/151 | 40/40 | 2.3 s |
-| `qwen3:8b`, `off` | 154/160 | 146/179 | 30/44 | 12.7 s |
-| `qwen3:8b`, `lexical` | 128/130 | 160/193 | 31/44 | 12.6 s |
-| `qwen3:8b`, `model` (the `auto` default) | 225/225 | 60/61 | 40/41 | 34.9 s |
+| Offline heuristic, `lexical` | 113/113 | 151/151 | 40/40 | under 0.1 s |
+| `qwen3:8b`, `off` | 92/95 | 46/48 | 35/40 | 4.5 s |
+| `qwen3:8b`, `lexical` | 91/95 | 40/45 | 32/40 | 4.5 s |
+| `qwen3:8b`, `model` (the `auto` default) | 126/126 | 9/9 | 40/40 | 8.4 s |
 
-The same 8B model writes the answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check added citations where one or two passages supported the claim. Its one unfaithful answer is about sourdough bread: the model asked the user to provide sources instead of saying it found none. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
+The same 8B model writes the answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check adds citations where one or two passages support the claim. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
 
 ## Known limitations
 
-- The `model` citation check triples answer time, from about 12 to 35 seconds a question. `lexical` is free but catches little in model answers: it changed 25 citations in the quality eval, and the judge agreed with 8 of the changes.
+- The `model` citation check nearly doubles answer time, from 4.5 to 8.4 seconds a question. `lexical` is free but catches little in model answers: it changed 4 citations in the quality eval, and the judge agreed with 3. Most unsupported sentences carry no citation for it to check.
 - The faithfulness numbers come from an 8B judge that also wrote the answers. A larger judge, checked against more human labels, would make them worth more.
 - Without `nomic-embed-text`, `doc_search` uses BM25 alone and finds half the paraphrased questions.
 - A passing mention can satisfy the word check. An embedding match can also be related to the question without answering it.

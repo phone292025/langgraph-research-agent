@@ -39,7 +39,7 @@ For comparisons the evaluator checks each subject separately. If a subject is mi
 
 **Reasoners behind one interface.** `OllamaReasoner` and `HeuristicReasoner` both implement `plan()` and `answer()`, and the graph doesn't know which one it has. The agent uses a local Ollama model when one is running, and the rule-based heuristic otherwise. The heuristic needs nothing installed, keeps the tests deterministic, and is the fallback whenever a model call fails or returns an invalid plan.
 
-**A local model.** I developed against `qwen3:8b` on a laptop RTX 5070 (8 GB, 100% on GPU). It is free and keeps every prompt on the machine. With the model loaded, a plan takes 4 to 6 seconds, an answer 6 to 9, and a research turn 10 to 21 seconds including tool calls. Loading the model the first time took 79 seconds. The trade-off is quality: an 8B model follows instructions less reliably than a large hosted model, so code checks its output (below).
+**A local model.** I developed against `qwen3:8b` on a laptop RTX 5070 (8 GB, 100% on GPU). It is free and keeps every prompt on the machine. With the model loaded, a plan takes about 2 seconds, an answer about 4, and a research turn averages 4.5 seconds, or 8.4 with the citation check. Loading the model the first time took 79 seconds. The trade-off is quality: an 8B model follows instructions less reliably than a large hosted model, so code checks its output (below).
 
 **Structured output for the plan.** The planner returns a Pydantic `PlanDecision`, and Ollama gets its JSON schema in the `format` field, which constrains generation to valid JSON. Tool names are a `Literal`, so the model can't name a tool that doesn't exist, and the planner node still checks every step against the registry.
 
@@ -59,9 +59,13 @@ For comparisons the evaluator checks each subject separately. If a subject is mi
 
 **Citations are checked before the answer is shown.** The `lexical` check requires at least 40% of the sentence's content words and every number in the cited source. A failing citation moves to a source that shares at least half the words and supports the numbers, or the responder removes the citation. The `model` check asks the local model whether the cited sources support each sentence. For uncited claims, it can add citations to one or two passages after verifying them together. If only the broader evidence supports the claim, it stays uncited. Unsupported claims are deleted. If verification fails, the responder discards the draft and checks an extractive summary lexically. `RA_VERIFY=auto` uses model verification for Ollama and lexical verification for the heuristic.
 
-The quality eval shows why the default differs. On `qwen3:8b` answers the `lexical` check changed 25 citations, and the judge agreed with only 8 of the changes. Most of the model's unsupported sentences carry no citation at all, so a citation check can't reach them. Faithful answers went from 30 of 44 with no check to 31 with `lexical` and 40 of 41 with `model`. For "What is the capital of Australia?", which the documents don't cover, the unchecked model answered "Canberra" from its own knowledge; the `model` check deleted the sentence and the agent said it couldn't find sources. The cost is time: 35 seconds a question instead of 12.
+The quality eval shows why the default differs. On `qwen3:8b` answers the `lexical` check changed 4 citations, and the judge agreed with 3 of the changes. Most of the model's unsupported sentences carry no citation at all, so a citation check can't reach them. Faithful answers went from 35 of 40 with no check to 32 with `lexical` and 40 of 40 with `model`. The cost is time: 8.4 seconds a question instead of 4.5.
+
+The answer prompt matters as much as the check. With the first prompt, the unchecked model answered "What is the capital of Australia?", which the documents don't cover, with "Canberra" from its own knowledge, and 14 of 44 answers had unsupported sentences. The current prompt tells it to end every factual sentence with a citation, to leave out what no source says even when it knows it, and to answer a question the evidence doesn't cover with one fixed sentence. Now it abstains on all four out-of-scope questions by itself, and 5 of 40 answers have an unsupported sentence.
 
 **Parallel searches with a thread pool, not `Send`.** A round's searches don't depend on each other, so the researcher runs them in a thread pool and merges results in plan order, which keeps citation numbers stable. LangGraph's `Send` would show each search as its own node in the trace, but every search would then write into shared state through a reducer, and the citation numbering would need a separate merge node. The thread pool gets the same speed-up inside one node.
+
+**Measure before speeding up.** With the `model` check on, an answer took 35 seconds. A profile that logged every Ollama call showed Ollama itself busy for only a third of that. A tiny request took 0.07 seconds inside Ollama and 2.1 seconds end to end: on Windows, `localhost` resolves to IPv6 first, Ollama listens on IPv4, and each new connection waited 2 seconds before falling back. A turn makes 10 to 15 calls. The default address is now `127.0.0.1`, and one shared HTTP session keeps connections open, which cut a turn from 36 to 19 seconds on 8 questions. The judge then took most of what was left, so the check sends its sentences in parallel, and this Ollama serves about two at once. I also tried a judge prompt that limits its reason to 12 words. It was 2.3 times faster per verdict and agreed with the full prompt on 306 of 314 sentences, but end to end it passed two answers the eval judge rejected (38 of 40 faithful against 40 of 40) to save 2 seconds, so the check keeps the full prompt. The stricter answer prompt did the rest, because shorter answers have fewer sentences to judge.
 
 **Untrusted text.** Web snippets reach the responder prompt and could carry prompt injection. The prompt marks evidence as data inside `<evidence>` tags, and every tool is read-only, so the worst outcome is a misleading answer, not an action.
 
@@ -73,22 +77,21 @@ There are two evals: one checks behaviour with exact rules, the other judges ans
 
 The eval went through four versions. Version 1 failed `qwen3:8b` on 2 turns, and both failures were the eval's fault: it required the heuristic planner's exact step count, and expected a search for a nonsense question that the model rightly called nonsense. Version 2 checks behaviour any reasoner should show. Version 3 adds the "hi" turn, after the model planned a web search for a greeting. Version 4 adds the paraphrase and no-match cases, which BM25 alone fails, so the eval now shows what embeddings are for.
 
-`eval/quality.py` asks 44 questions, 4 of them outside the documents, and has the local model judge every sentence of each answer: cited sentences against their sources, uncited ones against everything the turn retrieved. An answer is faithful when every sentence passes; one that only abstains doesn't count. Before trusting the judge, `--judge-only` scores it against 20 hand-labelled claims, and it agrees with all 20. The results are in the citation-check section above: 30 of 44 answers faithful with no check, 40 of 41 with the `model` check. The heuristic scores 40 of 40 because it copies its sentences from the sources.
+`eval/quality.py` asks 44 questions, 4 of them outside the documents, and has the local model judge every sentence of each answer: cited sentences against their sources, uncited ones against everything the turn retrieved. An answer is faithful when every sentence passes; one that only abstains doesn't count. Before trusting the judge, `--judge-only` scores it against 20 hand-labelled claims, and it agrees with all 20. The results are in the citation-check section above: 35 of 40 answers faithful with no check, 40 of 40 with the `model` check. The heuristic scores 40 of 40 because it copies its sentences from the sources.
 
-The number to distrust is the 40 of 41. The same 8B model writes the answers, deletes the sentences it thinks are unsupported, and then judges what is left, so it is partly grading its own work. The 30 of 44 without a check is the more reliable figure, and it says the model adds unsupported sentences to about a third of its answers.
+The number to distrust is the 40 of 40. The same 8B model writes the answers, deletes the sentences it thinks are unsupported, and then judges what is left, so it is partly grading its own work. The 35 of 40 without a check is the more reliable figure, and it says the model still adds an unsupported sentence to about one answer in eight.
 
 ## What I'd improve with more time
 
-Done since the first version: the answer-quality eval, hybrid retrieval, the citation check with numbers and the model judge, parallel searches and a per-thread lock (above).
+Done since the first version: the answer-quality eval, hybrid retrieval, the citation check with numbers and the model judge, parallel searches, a per-thread lock and a model check fast enough to leave on (above).
 
 1. **A different judge.** The judge is the same 8B model that writes and checks the answers, so the `model` row partly measures self-agreement. A larger model from another family, checked against a few hundred human labels instead of 20, would make the faithfulness score worth more.
-2. **A faster model check.** The `model` check judges sentences one call at a time and triples answer time. Judging all sentences in one call, or only the sentences the `lexical` check is unsure about, would cut most of that.
-3. **More eval questions from real use.** 44 questions can show a gap of about 15 points between two versions, not a small one, and I wrote them myself.
-4. **A reranker** after hybrid retrieval, to reorder the top candidates with a cross-encoder.
-5. **A model-based evaluator** that judges relevance and coverage, not counts.
-6. **Summarizing old turns** instead of passing the last 8 messages.
-7. **Fetching full pages** for the best web results instead of using snippets.
-8. **Human in the loop** with `interrupt()` to approve or edit the plan.
+2. **More eval questions from real use.** 44 questions can show a gap of about 15 points between two versions, not a small one, and I wrote them myself.
+3. **A reranker** after hybrid retrieval, to reorder the top candidates with a cross-encoder.
+4. **A model-based evaluator** that judges relevance and coverage, not counts.
+5. **Summarizing old turns** instead of passing the last 8 messages.
+6. **Fetching full pages** for the best web results instead of using snippets.
+7. **Human in the loop** with `interrupt()` to approve or edit the plan.
 
 ## A challenge and how I solved it
 
