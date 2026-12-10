@@ -7,11 +7,10 @@ from __future__ import annotations
 
 from array import array
 
-import requests
-
 from research_agent.config import Settings
 from research_agent.embeddings import EmbeddingError, OllamaEmbedder, _normalize
 from research_agent.graph import ResearchAgent
+from research_agent.ollama_http import SESSION
 from research_agent.reasoners import PlanDecision, PlanStepModel
 from research_agent.tools import LocalDocIndex, ToolRegistry, make_embedder
 from tests.test_agent import ScriptedReasoner
@@ -143,7 +142,7 @@ def test_auto_mode_uses_bm25_when_the_embedding_model_is_missing(monkeypatch, tm
         def json(self):
             return {"models": [{"name": "qwen3:8b"}]}
 
-    monkeypatch.setattr(requests, "get", lambda url, timeout=None: Tags())
+    monkeypatch.setattr(SESSION, "get", lambda url, timeout=None: Tags())
     embedder, note = make_embedder(Settings(retrieval="auto", db_path=str(tmp_path / "cp.sqlite")))
     assert embedder is None
     assert "ollama pull nomic-embed-text" in note
@@ -153,7 +152,7 @@ def test_bm25_mode_never_contacts_ollama(monkeypatch, tmp_path):
     def boom(*a, **kw):
         raise AssertionError("bm25 mode should not call Ollama")
 
-    monkeypatch.setattr(requests, "get", boom)
+    monkeypatch.setattr(SESSION, "get", boom)
     registry = ToolRegistry(Settings(retrieval="bm25", offline=True, db_path=str(tmp_path / "cp.sqlite")))
     assert registry.retrieval_note == "BM25"
 
@@ -175,7 +174,7 @@ def test_embedder_caches_vectors_on_disk(monkeypatch, tmp_path):
         calls.append(json["input"])
         return Reply(len(json["input"]))
 
-    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(SESSION, "post", post)
     OllamaEmbedder("nomic-embed-text", "http://x", str(tmp_path)).embed_documents(["a", "b"])
     again = OllamaEmbedder("nomic-embed-text", "http://x", str(tmp_path)).embed_documents(["a", "b", "c"])
     assert calls == [["search_document: a", "search_document: b"], ["search_document: c"]]

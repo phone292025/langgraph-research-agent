@@ -9,6 +9,7 @@ import requests
 
 from research_agent.config import Settings
 from research_agent.graph import ResearchAgent, make_reasoner, open_checkpointer
+from research_agent.ollama_http import SESSION
 from research_agent.reasoners import PLAN_SCHEMA, AnswerContext, OllamaReasoner, PlanContext, ReasonerError
 
 GOOD_PLAN = {
@@ -70,15 +71,27 @@ def plan_ctx(**kw) -> PlanContext:
     return PlanContext(**{**base, **kw})
 
 
+def bypassed(*args, **kwargs):
+    raise AssertionError("Ollama calls must go through research_agent.ollama_http.SESSION")
+
+
 @pytest.fixture
 def fake(monkeypatch):
     def install(replies, models=("qwen3:8b",)):
         server = FakeOllama(replies, models)
-        monkeypatch.setattr(requests, "get", server.get)
-        monkeypatch.setattr(requests, "post", server.post)
+        monkeypatch.setattr(SESSION, "get", server.get)
+        monkeypatch.setattr(SESSION, "post", server.post)
+        # A call that skips the shared session would open a new connection each time.
+        monkeypatch.setattr(requests, "get", bypassed)
+        monkeypatch.setattr(requests, "post", bypassed)
         return server
 
     return install
+
+
+def test_default_address_avoids_the_windows_localhost_delay():
+    # "localhost" tries IPv6 first, and Ollama listens on IPv4, so each new connection waited 2 seconds.
+    assert Settings().ollama_url == "http://127.0.0.1:11434"
 
 
 def test_plan_schema_is_flat():
@@ -118,7 +131,7 @@ def test_unreachable_server_or_missing_model_is_reported(monkeypatch, fake):
     def down(*a, **k):
         raise requests.ConnectionError("refused")
 
-    monkeypatch.setattr(requests, "get", down)
+    monkeypatch.setattr(SESSION, "get", down)
     ok, reason = OllamaReasoner.available("qwen3:8b", "http://x")
     assert not ok and "not reachable" in reason
 
@@ -144,9 +157,11 @@ def test_full_turn_with_ollama(fake, tmp_path):
 
 
 def test_bad_ollama_plan_falls_back_to_heuristic(fake, tmp_path):
-    fake([chat_reply("not json at all"), chat_reply("Answer [1].")])
+    server = fake([chat_reply("not json at all"), chat_reply("Answer [1].")])
     settings = Settings(llm_mode="ollama", offline=True, verify="lexical", db_path=str(tmp_path / "cp.sqlite"))
     agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
     state = agent.ask("t", "What is LangGraph?")
+    # Both calls reached the fake, so the fallback came from the bad JSON, not a bypassed transport.
+    assert len(server.posts) == 2
     assert any("ollama plan step failed" in e for e in state["errors"])
     assert state["plan"], "the heuristic planner should have produced a plan"

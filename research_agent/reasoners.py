@@ -209,8 +209,10 @@ class OllamaReasoner:
         """Is the Ollama server running with this model pulled? Returns (ok, reason)."""
         import requests
 
+        from .ollama_http import SESSION
+
         try:
-            resp = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=2)
+            resp = SESSION.get(f"{base_url.rstrip('/')}/api/tags", timeout=2)
             resp.raise_for_status()
             names = {m.get("name", "") for m in resp.json().get("models", [])}
         except Exception as exc:
@@ -222,6 +224,8 @@ class OllamaReasoner:
 
     def chat(self, system: str, prompt: str, fmt: dict | None, temperature: float) -> str:
         import requests
+
+        from .ollama_http import SESSION
 
         body = {
             "model": self.model,
@@ -235,7 +239,7 @@ class OllamaReasoner:
         if self._think_supported:
             body["think"] = False  # reasoning models like Qwen3 answer much faster without a thinking pass
         try:
-            resp = requests.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
+            resp = SESSION.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
             if resp.status_code == 400 and "think" in resp.text.lower() and self._think_supported:
                 # Models without a thinking mode reject the flag. Remember that and retry once.
                 self._think_supported = False

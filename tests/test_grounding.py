@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pytest
-import requests
 
 from research_agent.config import Settings
 from research_agent.graph import ResearchAgent, open_checkpointer
@@ -19,6 +18,7 @@ from research_agent.grounding import (
     split_claims,
     unsupported_numbers,
 )
+from research_agent.ollama_http import SESSION
 from tests.test_agent import ScriptedReasoner
 from tests.test_ollama import FakeOllama, chat_reply
 
@@ -254,7 +254,7 @@ def test_heuristic_answers_pass_the_check_unchanged(settings):
 
 def test_judge_sends_a_pinned_request_with_the_claim_as_data(monkeypatch):
     server = FakeOllama([chat_reply(json.dumps({"reason": "The source says so.", "verdict": "supported"}))])
-    monkeypatch.setattr(requests, "post", server.post)
+    monkeypatch.setattr(SESSION, "post", server.post)
     verdict = OllamaJudge("qwen3:8b", "http://localhost:11434").supports("SqliteSaver writes a file.", [CHECKPOINTS])
     assert verdict.verdict == "supported"
     body = server.posts[0]

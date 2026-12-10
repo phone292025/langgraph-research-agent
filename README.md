@@ -137,7 +137,7 @@ With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embeddi
 | --- | --- | --- |
 | `RA_LLM` | `auto` | `auto`, `ollama` or `heuristic` |
 | `RA_OLLAMA_MODEL` | `qwen3:8b` | Ollama model name |
-| `RA_OLLAMA_URL` | `http://localhost:11434` | Ollama server address |
+| `RA_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server address. On Windows, `localhost` tries IPv6 first and each new connection to Ollama waited 2 seconds, so prefer `127.0.0.1` |
 | `RA_EXTRA_DOCS` | unset | Extra `.md`, `.txt` or `.pdf` files or folders for `doc_search`, separated by `;` |
 | `RA_OFFLINE` | off | `1` turns off `web_search` and `wikipedia` |
 | `RA_FAIL_TOOLS` | unset | Comma-separated tool names that fail on purpose, for demos |

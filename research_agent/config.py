@@ -20,7 +20,7 @@ class Settings:
     llm_mode: str = "auto"
     # Local model settings, used when llm_mode resolves to Ollama.
     ollama_model: str = "qwen3:8b"
-    ollama_url: str = "http://localhost:11434"
+    ollama_url: str = "http://127.0.0.1:11434"
     # When True, the web_search and wikipedia tools refuse to touch the network.
     offline: bool = False
     # Tool names that should fail on purpose. Used to demo and test error handling.

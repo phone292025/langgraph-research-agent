@@ -22,6 +22,8 @@ from pathlib import Path
 
 import requests
 
+from .ollama_http import SESSION
+
 # nomic-embed-text was trained with these task prefixes and scores worse without them.
 QUERY_PREFIX = "search_query: "
 DOC_PREFIX = "search_document: "
@@ -45,7 +47,7 @@ def cosine(a: array, b: array) -> float:
 def embedder_available(model: str, base_url: str) -> tuple[bool, str]:
     """Is Ollama running with this embedding model pulled? Returns (ok, reason)."""
     try:
-        resp = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=2)
+        resp = SESSION.get(f"{base_url.rstrip('/')}/api/tags", timeout=2)
         resp.raise_for_status()
         names = {m.get("name", "") for m in resp.json().get("models", [])}
     except Exception as exc:
@@ -71,7 +73,7 @@ class OllamaEmbedder:
 
     def _post(self, texts: list[str]) -> list[list[float]]:
         try:
-            resp = requests.post(
+            resp = SESSION.post(
                 f"{self.base_url}/api/embed", json={"model": self.model, "input": texts}, timeout=self.timeout
             )
             resp.raise_for_status()
