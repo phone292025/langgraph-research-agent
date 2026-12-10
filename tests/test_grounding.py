@@ -154,6 +154,30 @@ def test_lexical_mode_leaves_uncited_sentences_alone():
     assert check_citations(text, SOURCES, list(SOURCES.values())) == (text, [])
 
 
+def test_model_restores_missing_citation_only_after_checking_that_source():
+    text = "SqliteSaver writes snapshots to a SQLite file."
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=WindJudge())
+    assert new == "SqliteSaver writes snapshots to a SQLite file [1]."
+    assert checks[0]["action"] == "added" and checks[0]["kept"] == [1]
+
+    class JointSupport:
+        def supports(self, claim, sources):
+            return SupportVerdict(reason="needs both", verdict="supported" if len(sources) > 1 else "not_supported")
+
+    assert check_citations(text, SOURCES, list(SOURCES.values()), judge=JointSupport()) == (text, [])
+
+
+def test_model_can_cite_two_complementary_passages_for_a_comparison():
+    erp = src(1, "ERP covers finance and purchasing.")
+    mes = src(2, "MES records production and downtime.")
+    other = src(3, "WMS handles shipping.")
+    evidence = [other, erp, mes]
+    text = "ERP covers finance while MES records production and downtime."
+    new, checks = check_citations(text, {s["id"]: s for s in evidence}, evidence, judge=WindJudge())
+    assert new == "ERP covers finance while MES records production and downtime [1][2]."
+    assert checks[0]["kept"] == [1, 2]
+
+
 def test_an_invented_citation_number_fails_like_an_unsupported_one():
     new, checks = check_citations("LangGraph runs exclusively on wind turbines [999].", SOURCES, list(SOURCES.values()))
     assert new == "LangGraph runs exclusively on wind turbines."
@@ -178,6 +202,13 @@ def test_judge_keeps_a_paraphrase_the_word_count_rejects():
     new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=ParaphraseJudge())
     assert new == text
     assert checks == []
+
+
+def test_verified_paraphrase_gets_the_only_available_source():
+    text = "Progress survives because each step is stored."
+    new, checks = check_citations(text, SOURCES, [CHECKPOINTS], judge=ParaphraseJudge())
+    assert new == "Progress survives because each step is stored [1]."
+    assert checks[0]["action"] == "added"
 
 
 # ----------------------------------------------------------------------- through the graph

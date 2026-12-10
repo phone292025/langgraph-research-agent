@@ -172,6 +172,22 @@ def _with_citations(raw: str, ids: list[int]) -> str:
     return f"{text} {marks}"
 
 
+def _citation_candidates(claim: str, evidence: list[Source], threshold: float) -> list[Source]:
+    """Pick one passage, or two when each supplies at least two distinct claim words."""
+    # With one passage the full-evidence verdict already identifies the source,
+    # even for a paraphrase with little word overlap.
+    if len(evidence) == 1 and not unsupported_numbers(claim, evidence):
+        return evidence
+    words = set(tokenize(claim))
+    matches = [words.intersection(tokenize(source_text(s))) for s in evidence]
+    first = max(range(len(matches)), key=lambda i: len(matches[i]))
+    chosen = [evidence[first]]
+    second = max(range(len(matches)), key=lambda i: len(matches[i] - matches[first]))
+    if len(matches[second] - matches[first]) >= 2:
+        chosen.append(evidence[second])
+    return chosen if lexically_supported(claim, chosen, max(threshold, MOVE_THRESHOLD)) else []
+
+
 def check_citations(
     answer: str,
     sources: dict[int, Source],
@@ -187,8 +203,9 @@ def check_citations(
 
     With a ``judge``, the judge decides for the sentence's sources together. It keeps
     paraphrases the word count rejects and catches contradictions that reuse the
-    source's words, at one model call per sentence. It also checks sentences that cite
-    nothing against all of ``evidence``.
+    source's words. For an uncited assertion, try one or two matching passages first.
+    Only attach their numbers if the judge confirms that subset alone. Otherwise check
+    the evidence together before deciding whether to delete the sentence.
 
     A sentence whose citations all fail moves to the evidence source with the most of its
     words, if that source passes the same test. Otherwise, without a judge, its citations
@@ -211,7 +228,12 @@ def check_citations(
 
         if not claim.cited:
             if judge is not None and evidence and is_assertion(claim.text):
-                verdict = judge.supports(claim.text, evidence)
+                candidates = _citation_candidates(claim.text, evidence, threshold)
+                verdict = judge.supports(claim.text, candidates or evidence)
+                if candidates and verdict.verdict == "supported":
+                    action, new_ids, reason = "added", sorted(s["id"] for s in candidates), verdict.reason
+                elif candidates and len(candidates) < len(evidence):
+                    verdict = judge.supports(claim.text, evidence)
                 if verdict.verdict != "supported":
                     action, new_ids, reason = "deleted", [], verdict.reason
         else:
