@@ -22,8 +22,10 @@ def passage_sentences(text: str) -> list[str]:
         stop = match["stop"]
         if stop == "." and (_ABBREVIATION.search(sentence) or re.fullmatch(r"\d+\.", sentence)):
             continue  # Titles, initials, dotted abbreviations and numbered list prefixes.
-        if stop[-1] in "\"'”’" and not match["citations"] and text[match.end():match.end() + 1].islower():
-            continue  # In '"Ready!" she said', the attribution belongs to the quote.
+        if not match["citations"] and text[match.end():match.end() + 1].islower():
+            # A sentence doesn't start in lowercase: "Robertson et al. in the 1980s" and
+            # '"Ready!" she said' each continue the sentence before the full stop.
+            continue
         parts.append(sentence)
         start = match.end()
     if start < len(text):

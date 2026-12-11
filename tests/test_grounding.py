@@ -16,6 +16,7 @@ from research_agent.grounding import (
     is_assertion,
     lexical_support,
     split_claims,
+    split_sentences,
     unsupported_numbers,
 )
 from research_agent.ollama_http import SESSION
@@ -33,6 +34,15 @@ RECURSION = src(2, "Each run has a recursion limit, 25 by default, that stops ru
 MES = src(3, "A manufacturing execution system records scrap, downtime and quality checks on the shop floor.")
 SOURCES = {s["id"]: s for s in (CHECKPOINTS, RECURSION, MES)}
 
+
+def test_a_lowercase_word_after_a_full_stop_continues_the_sentence():
+    # "et al." ends in a full stop, and a model wrote the citation at the end of the sentence.
+    [claim] = split_sentences("The algorithm was developed by Robertson et al. in the 1980s [3].")
+    assert claim.text == "The algorithm was developed by Robertson et al. in the 1980s."
+    assert claim.cited == [3]
+    # A closing quote still ends a sentence when a capital letter follows.
+    first, second = split_sentences('It offers three modes: "updates," "values," and "messages." The graph streams [1].')
+    assert first.text.endswith('"messages."') and second.cited == [1]
 
 def test_split_claims_keeps_citations_with_their_sentence():
     answer = (
@@ -310,7 +320,7 @@ def test_extractive_summary_cites_each_sentence_in_a_semantic_passage():
     source = src(
         7,
         'Dr. A. Lee wrote “A snapshot saves the graph state.”[99] The engine keeps older snapshots, e.g. for recovery. '
-        'it resumes from the latest snapshot...',
+        'It resumes from the latest snapshot...',
         title="Persistence",
     )
     ctx = AnswerContext(
@@ -319,7 +329,7 @@ def test_extractive_summary_cites_each_sentence_in_a_semantic_passage():
     )
     answer = HeuristicReasoner().answer(ctx)
     assert 'Dr. A. Lee wrote “A snapshot saves the graph state.” [7] The engine keeps older snapshots, e.g. for recovery [7].' in answer
-    assert "it resumes from the latest snapshot [7]..." in answer
+    assert "It resumes from the latest snapshot [7]..." in answer
     assert "[99]" not in answer
     assert [c.cited for c in split_claims(answer)] == [[7], [7], [7]]
     assert check_citations(answer, {7: source}, [source]) == (answer, [])
