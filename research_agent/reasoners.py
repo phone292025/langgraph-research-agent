@@ -17,8 +17,9 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from .evidence import passage_sentences
 from .state import Message, Source
-from .tools import tokenize
+from .tools import FOOTNOTE, tokenize
 
 ToolName = Literal["web_search", "wikipedia", "doc_search"]
 
@@ -398,17 +399,28 @@ def _keywords(text: str, limit: int = 8) -> str:
 
 
 def _first_sentences(text: str, n: int = 2) -> str:
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
-    return " ".join(parts[:n]).strip()
+    return " ".join(passage_sentences(text)[:n])
 
 
 def _relevant_sentences(text: str, q_terms: set[str], n: int = 2) -> str:
     """The ``n`` sentences that share the most terms with the question, kept in original order."""
-    parts = [p for p in re.split(r"(?<=[.!?])\s+", text.strip()) if len(p) > 20]
+    parts = [p for p in passage_sentences(text) if len(p) > 20]
     if len(parts) <= n:
         return " ".join(parts).strip()
     scored = sorted(range(len(parts)), key=lambda i: (-len(set(tokenize(parts[i])) & q_terms), i))[:n]
     return " ".join(parts[i] for i in sorted(scored)).strip()
+
+
+def _cite_passage(passage: str, source_id: int) -> str:
+    """Attach the retrieved source to each quoted sentence, including a clipped final one."""
+    # Bracketed footnotes in the original document aren't this thread's source IDs.
+    passage = FOOTNOTE.sub("", passage).strip()
+    cited = []
+    for sentence in passage_sentences(passage):
+        words = sentence.rstrip(".!?")
+        if words:
+            cited.append(f"{words} [{source_id}]{sentence[len(words):]}")
+    return " ".join(cited)
 
 
 class HeuristicReasoner:
@@ -527,7 +539,7 @@ class HeuristicReasoner:
             if matches:
                 source = matches[0]
                 passage = _relevant_sentences(source["snippet"], set(tokenize(subject)))
-                lines.append(f"- **{subject}**: {passage or source['snippet']} [{source['id']}]")
+                lines.append(f"- **{subject}**: " + _cite_passage(passage or source["snippet"], source["id"]))
         return lines
 
     def _summary_lines(self, ctx: AnswerContext) -> list[str]:
@@ -555,7 +567,7 @@ class HeuristicReasoner:
         for _, _, sid, passage in ranked[:6]:
             if passage and passage not in seen_text:
                 seen_text.add(passage)
-                lines.append(f"- {passage} [{sid}]")
+                lines.append("- " + _cite_passage(passage, sid))
         return lines
 
     def _answer_from_memory(self, ctx: AnswerContext) -> str:

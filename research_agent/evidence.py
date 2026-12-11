@@ -8,6 +8,29 @@ from urllib.parse import SplitResult, urlsplit
 from .state import ResearchState, Source
 
 
+_SENTENCE_BREAK = re.compile(r"""(?P<stop>[.!?]+["'”’)]*)(?P<citations>(?:[ \t]*\[\d+\])*)(?P<gap>\s+)""")
+_ABBREVIATION = re.compile(r"\b(?:(?i:mr|mrs|ms|dr|prof|sr|jr|vs)|[A-Z]|(?:[A-Za-z]\.)+[A-Za-z])\.$")
+
+
+def passage_sentences(text: str) -> list[str]:
+    """Split English prose the same way when quoting a passage and checking its claims."""
+    text = text.strip()
+    parts = []
+    start = 0
+    for match in _SENTENCE_BREAK.finditer(text):
+        sentence = text[start:match.start("gap")]
+        stop = match["stop"]
+        if stop == "." and (_ABBREVIATION.search(sentence) or re.fullmatch(r"\d+\.", sentence)):
+            continue  # Titles, initials, dotted abbreviations and numbered list prefixes.
+        if stop[-1] in "\"'”’" and not match["citations"] and text[match.end():match.end() + 1].islower():
+            continue  # In '"Ready!" she said', the attribution belongs to the quote.
+        parts.append(sentence)
+        start = match.end()
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
 def web_url_parts(url: str) -> SplitResult | None:
     """A CLI citation needs a complete HTTP(S) URL, independent of the provider."""
     if not url or any(c.isspace() or ord(c) < 32 for c in url):

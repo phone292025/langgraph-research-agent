@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .evidence import passage_sentences
 from .reasoners import OllamaReasoner, _inline_refs
 from .state import Source
 from .tools import tokenize
@@ -28,8 +29,8 @@ from .tools import tokenize
 CITATION = re.compile(r"\[(\d+)\]")
 # "... in memory. [2] Next" puts the citation after the full stop. Move it before, so
 # splitting on sentence ends keeps the citation with the sentence it belongs to.
-_CITE_AFTER_STOP = re.compile(r"([.!?])((?:\s*\[\d+\])+)")
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(*`_-])")
+_CITE_AFTER_STOP = re.compile(r"([.!?]+)((?:[ \t]*\[\d+\])+)")
+_CITATION_ONLY_LINE = re.compile(r"""(?<=[.!?"'”’)])\r?\n[ \t]*((?:\[\d+\][ \t]*)+)(?=\r?$)""", re.M)
 # Where the text the responder or the heuristic appends starts: the source list, the notes
 # about failed tools and changed citations, and the heuristic's offline-mode line.
 _TRAILER = re.compile(r"\n\n(?:Sources:|Note: (?:some |\d+ sentences? cited|I left out)|\(Offline heuristic mode)", re.S)
@@ -53,7 +54,7 @@ def split_sentences(answer: str) -> list[Claim]:
     body = normalize_citations(answer_body(answer))
     claims = []
     for line in body.splitlines():
-        for sentence in _SENTENCE_END.split(line.strip()):
+        for sentence in passage_sentences(line):
             ids = [int(n) for n in CITATION.findall(sentence)]
             text = CITATION.sub("", sentence)
             text = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", text)  # bullet or list marker
@@ -161,6 +162,9 @@ def lexically_supported(claim: str, sources: list[Source], threshold: float = SU
 
 def normalize_citations(text: str) -> str:
     """Move citations that follow a full stop to before it: "x. [2]" becomes "x [2]."."""
+    # Some drafts wrap trailing citations onto their own line. A line that also
+    # contains prose can start a new claim, so keep its citations on that line.
+    text = _CITATION_ONLY_LINE.sub(lambda m: " " + m[1].rstrip(), text)
     return _CITE_AFTER_STOP.sub(lambda m: f"{m.group(2)}{m.group(1)}", text)
 
 

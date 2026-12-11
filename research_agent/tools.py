@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import re
 import threading
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -177,7 +177,6 @@ class _Chunk:
     title: str
     url: str
     text: str
-    tokens: Counter
     length: int
 
 
@@ -239,6 +238,7 @@ class LocalDocIndex:
         min_similarity: float = 0.0,
     ):
         self.chunks: list[_Chunk] = []
+        self._postings: dict[str, dict[int, float]] = {}
         self.load_errors: list[str] = []
         self.embedder = embedder
         self.min_similarity = min_similarity
@@ -254,12 +254,16 @@ class LocalDocIndex:
                 self._load_file(p)
             else:
                 self.load_errors.append(f"extra doc not found: {raw}")
-        self.avg_len = (sum(c.length for c in self.chunks) / len(self.chunks)) if self.chunks else 1.0
-        df: Counter = Counter()
-        for c in self.chunks:
-            df.update(set(c.tokens))
         n = len(self.chunks)
-        self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
+        if n:
+            avg_len = sum(c.length for c in self.chunks) / n
+            norms = [self.K1 * (1 - self.B + self.B * c.length / avg_len) for c in self.chunks]
+            # Once the corpus is loaded, each term's BM25 contribution is fixed.
+            for postings in self._postings.values():
+                df = len(postings)
+                idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+                for i, tf in postings.items():
+                    postings[i] = idf * tf * (self.K1 + 1) / (tf + norms[i])
 
     @property
     def sources_summary(self) -> str:
@@ -269,7 +273,10 @@ class LocalDocIndex:
     def _add(self, title: str, url: str, text: str) -> None:
         toks = tokenize(title + " " + text)
         if toks:
-            self.chunks.append(_Chunk(title=title, url=url, text=text, tokens=Counter(toks), length=len(toks)))
+            i = len(self.chunks)
+            self.chunks.append(_Chunk(title=title, url=url, text=text, length=len(toks)))
+            for term, tf in Counter(toks).items():
+                self._postings.setdefault(term, {})[i] = tf
 
     def _load_dir(self, folder: Path) -> None:
         if not folder.is_dir():
@@ -372,19 +379,15 @@ class LocalDocIndex:
         """Chunk indexes ranked by BM25, best first."""
         # A chunk must match at least half of the query terms to count as relevant.
         min_matches = max(1, math.ceil(len(q_terms) / 2))
-        scored = []
-        for i, c in enumerate(self.chunks):
-            matched = [t for t in q_terms if t in c.tokens]
-            if len(matched) < min_matches:
-                continue
-            score = 0.0
-            for t in matched:
-                tf = c.tokens[t]
-                denom = tf + self.K1 * (1 - self.B + self.B * c.length / self.avg_len)
-                score += self.idf.get(t, 0.0) * tf * (self.K1 + 1) / denom
-            scored.append((score, i))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [i for _, i in scored]
+        scores: dict[int, float] = defaultdict(float)
+        matches: dict[int, int] = defaultdict(int)
+        for term in q_terms:
+            for i, weight in self._postings.get(term, {}).items():
+                scores[i] += weight
+                matches[i] += 1
+        candidates = (i for i in scores if matches[i] >= min_matches)
+        # Equal scores keep the original document order, even across different postings.
+        return sorted(candidates, key=lambda i: (-scores[i], i))
 
     def _disable_embeddings(self, exc: Exception) -> None:
         self.embedder = None
@@ -396,9 +399,12 @@ class LocalDocIndex:
             return []
         try:
             with self._lock:  # the researcher runs searches in parallel; embed the chunks once
+                embedder = self.embedder
+                if embedder is None:  # another search fell back to BM25 while this one waited
+                    return []
                 if self._vectors is None:
-                    self._vectors = self.embedder.embed_documents([f"{c.title}\n{c.text}" for c in self.chunks])
-            q = self.embedder.embed_query(query)
+                    self._vectors = embedder.embed_documents([f"{c.title}\n{c.text}" for c in self.chunks])
+            q = embedder.embed_query(query)
         except EmbeddingError as exc:
             self._disable_embeddings(exc)
             return []

@@ -15,6 +15,7 @@ It runs in three parts:
 3. Scores, per answer:
    * retrieved: an expected section was among the turn's evidence (exact check)
    * cited: the answer cites an expected section (exact check)
+   * citation coverage: the share of scored claims carrying a source number (exact check)
    * claim support: each cited sentence is supported by the sources it cites (judge)
    * uncited claims: each sentence that states something without a citation is checked
      against all of the turn's evidence (judge). "The sources don't say" is an
@@ -156,6 +157,7 @@ def summarize(rows: list[dict], judged: bool) -> dict:
         "cited_expected": rate([r["cited_expected"] for r in rows]),
         "claims": len(cited),
         "uncited_claims": len(uncited),
+        "citation_coverage": f"{len(cited)}/{len(cited) + len(uncited)}" if cited or uncited else "-",
         "only_abstained": sum(1 for r in rows if not r["claims"] and r["abstentions"]),
         "mean_seconds": round(sum(r["seconds"] for r in rows) / max(len(rows), 1), 1),
     }

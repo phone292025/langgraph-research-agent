@@ -28,6 +28,7 @@ from .ollama_http import SESSION
 QUERY_PREFIX = "search_query: "
 DOC_PREFIX = "search_document: "
 BATCH = 64
+_sumprod = getattr(math, "sumprod", None)  # available since Python 3.12
 
 
 class EmbeddingError(Exception):
@@ -41,6 +42,8 @@ def _normalize(vec: list[float]) -> array:
 
 def cosine(a: array, b: array) -> float:
     """Both vectors are normalized, so the dot product is the cosine similarity."""
+    if _sumprod is not None and len(a) == len(b):
+        return _sumprod(a, b)
     return sum(x * y for x, y in zip(a, b))
 
 

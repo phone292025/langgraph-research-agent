@@ -6,13 +6,15 @@ A fake embedder stands in for Ollama, so the tests are deterministic and need no
 from __future__ import annotations
 
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from research_agent.config import Settings
 from research_agent.embeddings import EmbeddingError, OllamaEmbedder, _normalize
 from research_agent.graph import ResearchAgent
 from research_agent.ollama_http import SESSION
 from research_agent.reasoners import PlanDecision, PlanStepModel
-from research_agent.tools import LocalDocIndex, ToolRegistry, make_embedder
+from research_agent.tools import LocalDocIndex, ToolRegistry, make_embedder, tokenize
 from tests.test_agent import ScriptedReasoner
 
 # Concept words the fake embedder recognises. Texts that share a concept get similar vectors.
@@ -113,6 +115,18 @@ def test_keyword_hits_still_rank_first_with_embeddings_on(tmp_path):
     assert hits[0]["url"].endswith("#recursion-limit")
 
 
+def test_bm25_preserves_document_order_for_ties_across_postings(tmp_path):
+    query = "bronze quartz"
+    first, second = set(tokenize(query))
+    (tmp_path / "notes.md").write_text(
+        f"# Notes\n\n## First\n{second}\n\n## Second\n{first}\n", encoding="utf-8"
+    )
+    index = LocalDocIndex(str(tmp_path))
+    assert [hit["title"] for hit in index.search(query, 3)] == ["Notes: First", "Notes: Second"]
+    # An unknown third term still counts toward the two-of-three requirement.
+    assert index.search(query + " iridium", 3) == []
+
+
 def test_unrelated_query_returns_nothing(tmp_path):
     index = LocalDocIndex(write_docs(tmp_path), embedder=FakeEmbedder(), min_similarity=0.6)
     assert index.search("sourdough bread temperature", 3) == []
@@ -132,6 +146,34 @@ def test_embedding_failure_falls_back_to_bm25(tmp_path):
     assert hits[0]["url"].endswith("#recursion-limit"), "BM25 still answers"
     assert index.mode == "bm25"
     assert "server went away" in index.embed_error
+
+
+def test_queued_search_falls_back_when_another_query_disables_embeddings(tmp_path, monkeypatch):
+    index = LocalDocIndex(write_docs(tmp_path), embedder=FakeEmbedder(fail=True))
+    waiting, resume = Event(), Event()
+    lock = index._lock
+
+    class DelayFirstAcquire:
+        def __enter__(self):
+            if not waiting.is_set():
+                waiting.set()
+                assert resume.wait(5)
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(index, "_lock", DelayFirstAcquire())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        queued = pool.submit(index.search, "recursion limit", 3)
+        try:
+            assert waiting.wait(5)
+            immediate = index.search("recursion limit", 3)
+            assert index.mode == "bm25"
+        finally:
+            resume.set()
+        assert queued.result() == immediate
+        assert immediate[0]["url"].endswith("#recursion-limit")
 
 
 def test_auto_mode_uses_bm25_when_the_embedding_model_is_missing(monkeypatch, tmp_path):

@@ -44,12 +44,14 @@ def test_an_uncited_false_sentence_makes_the_answer_unfaithful(settings):
     row = scored(settings, "LangGraph runs exclusively on wind turbines [999].")
     assert [c["text"] for c in row["claims"]] == ["LangGraph runs exclusively on wind turbines."]
     assert row["faithful"] is False
+    assert quality.summarize([row], judged=False)["citation_coverage"] == "0/1"
 
 
 def test_an_answer_that_only_abstains_is_not_counted_as_faithful(settings):
     row = scored(settings, "The sources don't say how LangGraph is licensed.")
     assert row["claims"] == [] and row["abstentions"] == 1
     assert row["faithful"] is None
+    assert quality.summarize([row], judged=False)["citation_coverage"] == "-"
 
 
 def test_responder_notes_are_not_scored_as_claims(settings):

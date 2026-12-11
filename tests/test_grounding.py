@@ -19,6 +19,7 @@ from research_agent.grounding import (
     unsupported_numbers,
 )
 from research_agent.ollama_http import SESSION
+from research_agent.reasoners import AnswerContext, HeuristicReasoner
 from tests.test_agent import ScriptedReasoner
 from tests.test_ollama import FakeOllama, chat_reply
 
@@ -44,6 +45,13 @@ def test_split_claims_keeps_citations_with_their_sentence():
     assert [c.cited for c in claims] == [[1], [2], [1, 3]]
     assert claims[1].text == "It stops loops after 25 steps."
     assert claims[2].text == "Reducers append to lists."
+
+
+def test_wrapped_citation_stays_with_its_claim_and_next_line_keeps_its_own():
+    text = "The graph runs on wind turbines.\n[1]\n[3] An MES records scrap."
+    checked, changes = check_citations(text, SOURCES, list(SOURCES.values()), judge=WindJudge())
+    assert checked == "[3] An MES records scrap."
+    assert changes[0]["cited"] == [1]
 
 
 def test_abstentions_and_retry_hints_are_not_claims():
@@ -209,18 +217,20 @@ def test_judge_checks_sentences_in_parallel_and_keeps_their_order():
     assert new == "SqliteSaver writes snapshots to a SQLite file [1]. The recursion limit is 25 by default [2]."
     assert [c["action"] for c in checks] == ["deleted"]
 
-def test_judge_is_not_asked_about_a_sentence_the_check_cannot_place():
-    # Normalizing "... [1]" twice changes the sentence text, so it can't be found in the answer.
-    # The sequential check skipped it. A judge error on it must not discard the whole draft.
-    class Judge(WindJudge):
-        def supports(self, claim, sources):
-            if "continues" in claim:
-                raise ValueError("judge failed")
-            return super().supports(claim, sources)
+def test_judge_checks_a_sentence_with_citations_after_an_ellipsis():
+    text = "The engine runs on wind turbines... [1] SqliteSaver writes snapshots to a SQLite file [1]."
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=WindJudge())
+    assert new == "SqliteSaver writes snapshots to a SQLite file [1]."
+    assert checks[0]["claim"] == "The engine runs on wind turbines..."
 
-    text = "Research continues... [1] SqliteSaver writes snapshots to a SQLite file [1]."
-    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=Judge())
-    assert "SqliteSaver writes snapshots" in new
+
+def test_judge_checks_a_quoted_sentence_separately_from_the_next_claim():
+    text = 'Dr. A. Lee writes “SQLite saves snapshots.” [1] wind turbines power the engine [1].'
+    judge = WindJudge()
+    new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=judge)
+    assert new == 'Dr. A. Lee writes “SQLite saves snapshots.” [1]'
+    assert set(judge.claims) == {'Dr. A. Lee writes “SQLite saves snapshots.”', "wind turbines power the engine."}
+    assert checks[0]["action"] == "deleted"
 
 def test_an_invented_citation_number_fails_like_an_unsupported_one():
     new, checks = check_citations("LangGraph runs exclusively on wind turbines [999].", SOURCES, list(SOURCES.values()))
@@ -294,6 +304,37 @@ def test_heuristic_answers_pass_the_check_unchanged(settings):
     state = agent.ask("t", "What is LangGraph?")
     assert state["citation_checks"] == []
     assert "Sources:" in state["answer"]
+
+
+def test_extractive_summary_cites_each_sentence_in_a_semantic_passage():
+    source = src(
+        7,
+        'Dr. A. Lee wrote “A snapshot saves the graph state.”[99] The engine keeps older snapshots, e.g. for recovery. '
+        'it resumes from the latest snapshot...',
+        title="Persistence",
+    )
+    ctx = AnswerContext(
+        question="How does it resume?", history=[], topic="Persistence",
+        route="research", evidence=[source], semantic_source_id=7,
+    )
+    answer = HeuristicReasoner().answer(ctx)
+    assert 'Dr. A. Lee wrote “A snapshot saves the graph state.” [7] The engine keeps older snapshots, e.g. for recovery [7].' in answer
+    assert "it resumes from the latest snapshot [7]..." in answer
+    assert "[99]" not in answer
+    assert [c.cited for c in split_claims(answer)] == [[7], [7], [7]]
+    assert check_citations(answer, {7: source}, [source]) == (answer, [])
+
+
+def test_extractive_comparison_cites_each_subjects_sentences():
+    erp = src(5, "ERP records purchasing orders. It tracks the company finances.", "ERP")
+    mes = src(8, "MES records production orders. It tracks downtime on the shop floor.", "MES")
+    ctx = AnswerContext(
+        question="Compare ERP and MES", history=[], topic="", route="research",
+        evidence=[erp, mes], comparison=["ERP", "MES"],
+    )
+    answer = HeuristicReasoner().answer(ctx)
+    assert [c.cited for c in split_claims(answer)] == [[5], [5], [8], [8]]
+    assert check_citations(answer, {5: erp, 8: mes}, [erp, mes]) == (answer, [])
 
 
 def test_judge_sends_a_pinned_request_with_the_claim_as_data(monkeypatch):

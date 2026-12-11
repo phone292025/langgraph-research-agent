@@ -312,16 +312,21 @@ def test_tool_failures_are_reported_even_if_the_model_omits_them(settings):
 
 
 @pytest.mark.parametrize("msg", ["hi", "Hello!", "thanks", "thank you so much", "good morning", "hey there"])
-def test_small_talk_skips_research_and_lists_no_sources(settings, msg):
-    # Even a model that plans a search for "hi" (as qwen3 did) is overridden.
-    eager = PlanDecision(
-        action="research", rationale="x", topic="greeting",
-        steps=[PlanStepModel(tool="web_search", query="how to respond to a greeting")],
-    )
-    agent = make_agent(settings, reasoner=ScriptedReasoner([eager], []))
+def test_small_talk_skips_model_and_preserves_topic(settings, msg, monkeypatch):
+    reasoner = HeuristicReasoner()
+    agent = make_agent(settings, reasoner)
+    previous = agent.ask("t", "What is LangGraph?")
+
+    def unexpected_call(ctx):
+        pytest.fail("A greeting called the reasoner")
+
+    monkeypatch.setattr(reasoner, "plan", unexpected_call)
+    monkeypatch.setattr(reasoner, "answer", unexpected_call)
     path = nodes_run(agent, "t", msg)
     state = agent.state("t")
     assert path == ["planner", "responder"]
+    assert state["turn"] == previous["turn"] + 1
+    assert state["topic"] == previous["topic"] == "LangGraph"
     assert state["tool_log"] == []
     assert "Sources:" not in state["answer"]
     assert "research assistant" in state["answer"]
@@ -473,7 +478,7 @@ def test_footnote_marks_in_a_web_snippet_never_become_citations(settings):
         agent.registry.tools[name] = Tool(name, "fake", search, needs_network=False)
     answer = agent.ask("t", "What is the Mars rover Perseverance?")["answer"]
     first_line = next(line for line in answer.splitlines() if "car-sized" in line)
-    assert re.findall(r"\[(\d+)\]", first_line) == ["1"]
+    assert re.findall(r"\[(\d+)\]", first_line) == ["1", "1"]
 
 
 def test_a_repeated_source_gives_each_turn_its_own_passage(settings, tmp_path):

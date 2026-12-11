@@ -19,7 +19,7 @@ from .config import Settings
 from .evidence import distinct_passages, source_key, turn_evidence
 from .grounding import OllamaJudge, check_citations
 from .reasoners import (
-    META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, AnswerContext, HeuristicReasoner, PlanContext,
+    META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, SMALL_TALK_REPLY, AnswerContext, HeuristicReasoner, PlanContext,
     Reasoner, _keywords, comparison_subjects, subject_sources,
 )
 from .state import PlanStep, ResearchState, Source, ToolCall
@@ -100,6 +100,15 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
 
     # ------------------------------------------------------------------ planner
     def planner(state: ResearchState) -> ResearchState:
+        turn = sum(1 for m in state.get("messages", []) if m["role"] == "user")
+        if SMALL_TALK_PATTERN.match(state["question"]):
+            return {
+                "route": "answer",
+                "rationale": "Small talk, so there is nothing to research.",
+                "topic": state.get("topic", ""),
+                "plan": [],
+                "turn": turn,
+            }
         history = state.get("messages", [])[:-1]  # everything before the current question
         errors = list(state.get("errors", []))
         failed_tools = sorted({c["tool"] for c in state.get("tool_log", []) if not c.get("ok")})
@@ -140,12 +149,11 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if route == "answer" and steps and not META_PATTERN.search(state["question"]):
             route = "research"
             rationale += " (planner said 'answer' but listed searches; researching to be safe)"
-        small_talk = bool(SMALL_TALK_PATTERN.match(state["question"]))
         about_conversation = bool(META_PATTERN.search(state["question"]) or SOURCE_LIST_PATTERN.search(state["question"]))
         # A small model also says "answer" for new questions it thinks the earlier sources cover,
         # then cites those sources for claims they don't make. Only small talk and questions about
         # the conversation itself skip research. Anything else gets the offline planner's steps.
-        if not steps and not small_talk and not about_conversation and state.get("iteration", 0) == 0:
+        if not steps and not about_conversation and state.get("iteration", 0) == 0:
             fallback = heuristic.plan(ctx)
             steps = [{"tool": s.tool, "query": s.query} for s in fallback.steps if registry.usable(s.tool)]
             if steps:
@@ -156,9 +164,6 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         # On a retry round with nothing left to try (every tool failed or was skipped), the
         # route stays "research" with an empty plan. The responder then says the research
         # found nothing, instead of answering from memory about an earlier topic.
-        # Greetings and thanks never need tools, whatever the model planned.
-        if small_talk:
-            route, rationale = "answer", "Small talk, so there is nothing to research."
         if route == "answer":
             steps = []
         # Always search the local documents on the first round. A model sometimes plans one web
@@ -180,7 +185,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             "comparison": comparison,
             "plan": steps,
             "errors": errors,
-            "turn": sum(1 for m in state.get("messages", []) if m["role"] == "user"),
+            "turn": turn,
         }
 
     # ------------------------------------------------------------------ researcher
@@ -315,6 +320,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
 
     # ------------------------------------------------------------------ responder
     def responder(state: ResearchState) -> ResearchState:
+        if SMALL_TALK_PATTERN.match(state["question"]):
+            return {"answer": SMALL_TALK_REPLY, "messages": [{"role": "assistant", "content": SMALL_TALK_REPLY}]}
         sources = state.get("sources", [])
         errors = list(state.get("errors", []))
         route = state.get("route", "research")
@@ -340,10 +347,9 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         )
         if (route == "research" and not evidence) or (
             route == "answer"
-            and (SMALL_TALK_PATTERN.match(state["question"]) or (sources and SOURCE_LIST_PATTERN.search(state["question"])))
+            and sources and SOURCE_LIST_PATTERN.search(state["question"])
         ):
-            # A greeting, a list of sources and "I couldn't find anything" need no model: code
-            # answers instantly, and a model can't fill an empty evidence list from memory.
+            # A source list and a report of missing evidence need no model.
             text = heuristic.answer(ctx)
             return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
         missing = state.get("gaps", []) if comparison else []
