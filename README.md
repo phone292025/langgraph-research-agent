@@ -210,7 +210,7 @@ With model verification enabled, the agent selects one or two passages that matc
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                              # offline regression tests
+python -m pytest -q                              # 139 tests, about 5 seconds
 python -m eval.run_eval                          # behaviour eval: retrieval and conversation
 python -m eval.run_eval --end-to-end             # check the sources cited in final answers
 python -m eval.run_eval --llm ollama             # the same checks against the local model
@@ -241,7 +241,7 @@ The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about
 
 | Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
 | --- | --- | --- | --- | --- |
-| Offline heuristic, `lexical` | 264/264 | None uncited | 40/40 | under 0.1 s |
+| Offline heuristic, `lexical` | 264/264 | none | 40/40 | under 0.1 s |
 | `qwen3:8b`, `off` | 92/95 | 46/48 | 35/40 | 4.5 s |
 | `qwen3:8b`, `lexical` | 91/95 | 40/45 | 32/40 | 4.5 s |
 | `qwen3:8b`, `model` (the `auto` default) | 126/126 | 9/9 | 40/40 | 8.4 s |
