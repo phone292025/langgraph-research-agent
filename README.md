@@ -164,7 +164,7 @@ python main.py --llm heuristic          # skip the model, even if Ollama is runn
 python demo.py                          # scripted demo
 ```
 
-Chat commands include `/sources`, `/evidence`, `/history`, `/state`, `/threads`, `/thread <name>` and `/quit`.
+Chat commands include `/sources`, `/evidence`, `/history`, `/state`, `/threads`, `/thread <name>` and `/quit`. You can also ask "List your sources" or "Which sources did you cite in that answer?" The agent reads the thread directly, skips both model calls and preserves your topic.
 
 ### Checking a citation
 
@@ -210,7 +210,8 @@ With model verification enabled, the agent selects one or two passages that matc
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                              # 139 tests, about 5 seconds
+python -m pytest -q                              # 151 tests
+python -m eval.benchmark                         # index build, first pass and warm search
 python -m eval.run_eval                          # behaviour eval: retrieval and conversation
 python -m eval.run_eval --end-to-end             # check the sources cited in final answers
 python -m eval.run_eval --llm ollama             # the same checks against the local model
@@ -233,20 +234,22 @@ The behaviour eval in `eval/cases.json` scores retrieval and conversation separa
 
 The heuristic and `qwen3:8b` both score 8/8 on conversation. Three more retrieval cases need the book PDF, which isn't in the repo, and run only when `RA_EXTRA_DOCS` indexes it.
 
-With the notes and the 535-page PDF indexed (1,193 passages), hybrid search fell from 45.0 to 19.4 ms per query. The measurement used the median of seven runs of all 33 retrieval queries on Python 3.13, with document and query vectors already in memory. Both versions returned the same passages and URLs in the same order.
+With the notes and the 535-page PDF indexed (1,193 passages), warm hybrid search took **0.85 ms per query**, down from 15.22 ms at `10204f8`. The comparison alternated seven passes over the same 33 queries on Python 3.13 with identical document and query vectors in memory. These medians exclude indexing, embedding requests and answer generation.
 
-BM25 now stores each term's scoring weights at indexing time, and Python 3.12+ uses `math.sumprod` to score embedding vectors. Storing the weights grew the index from 10.6 to 12.8 MiB in a separate test with 10,000 synthetic sections. Greetings skip model planning and preserve the research topic for follow-ups. On five fresh threads with a warm `qwen3:8b`, the median greeting took 8 ms, down from 971 ms.
+On that larger collection, retrieval passed 31/33 checks, up from 29/33. When one file fills the results and the last passage matches only by keyword, a different file in the top three semantic matches can take that last spot. This recovered the streaming and memory sections. The other 81 result URLs kept their positions. Five excerpts changed because selection now scores only text that fits in the snippet. One paraphrase still missed the expected section about embeddings, and a question about Australia's capital returned two unrelated PDF pages.
+
+BM25 stores each term's scoring weights at indexing time. Hybrid search uses NumPy to score normalized document vectors together and keeps the last 128 query embeddings in memory per index. Repeating a question reuses the embedding and runs ranking again. The benchmark reports the first pass separately because contacting Ollama can dominate the time for new questions.
 
 The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about things the documents don't cover. The local model then judges every sentence of each answer against the sources it cites, or against everything the turn retrieved if it cites none. An answer is faithful when every sentence passes. Answers that only say "I couldn't find sources" don't count either way. Results without the book, with hybrid retrieval:
 
 | Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
 | --- | --- | --- | --- | --- |
-| Offline heuristic, `lexical` | 264/264 | none | 40/40 | under 0.1 s |
+| Offline heuristic, `lexical` | 160/160 | none | 40/40 | under 0.1 s |
 | `qwen3:8b`, `off` | 92/95 | 46/48 | 35/40 | 4.5 s |
 | `qwen3:8b`, `lexical` | 91/95 | 40/45 | 32/40 | 4.5 s |
 | `qwen3:8b`, `model` (the `auto` default) | 126/126 | 9/9 | 40/40 | 8.4 s |
 
-The offline heuristic used to put one citation after a multi-sentence passage, leaving 151 of 264 scored claims without an attached source. It now attaches the passage's source to each extracted sentence. On the same 44 questions, the local judge found support for all 264 cited claims, and the heuristic abstained on all four questions outside the notes.
+For direct hybrid searches over local documents, the offline summary leads with the top retrieved passage. It keeps the strongest semantic match and adds other sections when they cover new question terms. On the 39 questions with labeled sources, the first citation matched an expected section 39 times, up from 37. Across all 44 questions, the summaries went from 264 to 160 scored claims. The local judge found support for all 160 and rated all 44 responses relevant, including four abstentions. These checks do not measure whether the shorter summaries retained every useful detail.
 
 The same 8B model writes the model-generated answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check adds citations where one or two passages support the claim. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
 

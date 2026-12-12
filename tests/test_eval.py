@@ -59,6 +59,23 @@ def test_responder_notes_are_not_scored_as_claims(settings):
     assert len(row["claims"]) == 1 and row["faithful"] is True
 
 
+def test_first_citation_metric_uses_reading_order_and_counts_missing_citations(settings):
+    answers = [
+        "More detail [2]. The definition [1].",
+        "The definition [1]. More detail [2].",
+        "No citation.",
+    ]
+    agent = ResearchAgent(settings, reasoner=ScriptedReasoner([], answers))
+    case = {"id": "x", "ask": "What is LangGraph?", "expect_docs": ["langgraph.md#what-langgraph-is"]}
+    try:
+        rows = [quality.run_case(agent, case, str(i)) for i in range(3)]
+        summary = quality.summarize(rows, judged=False)
+        assert summary["cited_expected"] == "2/3"
+        assert summary["first_citation_expected"] == "1/3"
+    finally:
+        agent.checkpointer.conn.close()
+
+
 def test_a_failed_search_never_passes_a_no_match_case(tmp_path):
     broken = Settings(offline=True, retrieval="bm25", fail_tools=("doc_search",), db_path=str(tmp_path / "cp.sqlite"))
     scores, failures = eval_retrieval([{"query": "sourdough starter", "expect_none": True}], ToolRegistry(broken), False)

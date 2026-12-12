@@ -15,6 +15,7 @@ It runs in three parts:
 3. Scores, per answer:
    * retrieved: an expected section was among the turn's evidence (exact check)
    * cited: the answer cites an expected section (exact check)
+   * first citation: the first source cited in the answer is an expected section
    * citation coverage: the share of scored claims carrying a source number (exact check)
    * claim support: each cited sentence is supported by the sources it cites (judge)
    * uncited claims: each sentence that states something without a citation is checked
@@ -89,8 +90,9 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
     answer = state.get("answer", "")
     sentences = split_sentences(answer)
     claims = [c for c in sentences if c.cited or is_assertion(c.text)]
-    cited_ids = sorted({i for c in claims for i in c.cited})
+    cited_ids = list(dict.fromkeys(i for c in claims for i in c.cited))
     expect = case["expect_docs"]
+    expected_ids = {i for i, s in by_id.items() if any(e in s["url"] for e in expect)}
     return {
         "id": case["id"],
         "ask": case["ask"],
@@ -100,7 +102,8 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
         "evidence": [s["url"] for s in evidence],
         "cited": [by_id[i]["url"] for i in cited_ids if i in by_id],
         "retrieved": any(e in s["url"] for s in evidence for e in expect) if expect else None,
-        "cited_expected": any(e in by_id[i]["url"] for i in cited_ids if i in by_id for e in expect) if expect else None,
+        "cited_expected": bool(expected_ids.intersection(cited_ids)) if expect else None,
+        "first_citation_expected": bool(cited_ids and cited_ids[0] in expected_ids) if expect else None,
         "abstentions": sum(1 for c in sentences if not c.cited and ABSTENTION.search(c.text)),
         "claims": [
             {
@@ -161,6 +164,9 @@ def summarize(rows: list[dict], judged: bool) -> dict:
         "only_abstained": sum(1 for r in rows if not r["claims"] and r["abstentions"]),
         "mean_seconds": round(sum(r["seconds"] for r in rows) / max(len(rows), 1), 1),
     }
+    # Older partial runs did not save this metric. Avoid reporting a subset on resume.
+    if all("first_citation_expected" in r for r in rows):
+        summary["first_citation_expected"] = rate([r["first_citation_expected"] for r in rows])
     if judged:
         summary["claims_supported"] = rate([c["judge"] == "supported" for c in cited])
         summary["uncited_supported"] = rate([c["judge"] == "supported" for c in uncited])
