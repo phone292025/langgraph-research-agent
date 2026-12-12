@@ -35,6 +35,29 @@ MES = src(3, "A manufacturing execution system records scrap, downtime and quali
 SOURCES = {s["id"]: s for s in (CHECKPOINTS, RECURSION, MES)}
 
 
+def test_hybrid_summary_leads_with_top_result_and_skips_redundant_sections():
+    overview = src(1, "Orchid is a library for recording temperature.", "Orchid: Introduction")
+    setup = src(2, "The installer is used for the desktop version.", "Orchid: Setup")
+    history = src(3, "A group of students started the project.", "Orchid: History")
+    ctx = AnswerContext(
+        question="What is Orchid used for?", history=[], topic="Orchid", route="research",
+        evidence=[overview, setup, history], semantic_source_id=1,
+    )
+    claims = split_claims(HeuristicReasoner().answer(ctx))
+    assert [c.cited for c in claims] == [[1]]
+
+
+def test_hybrid_summary_keeps_a_second_section_that_answers_another_part():
+    overview = src(1, "Orchid is a library for recording temperature.", "Orchid: Overview")
+    storage = src(2, "Readings are saved to a CSV file.", "Orchid: Storage")
+    ctx = AnswerContext(
+        question="Explain Orchid and its storage", history=[], topic="Orchid", route="research",
+        evidence=[overview, storage], semantic_source_id=1,
+    )
+    claims = split_claims(HeuristicReasoner().answer(ctx))
+    assert [c.cited for c in claims] == [[1], [2]]
+
+
 def test_a_lowercase_word_after_a_full_stop_continues_the_sentence():
     # "et al." ends in a full stop, and a model wrote the citation at the end of the sentence.
     [claim] = split_sentences("The algorithm was developed by Robertson et al. in the 1980s [3].")

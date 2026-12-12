@@ -19,7 +19,8 @@ from .config import Settings
 from .evidence import distinct_passages, source_key, turn_evidence
 from .grounding import OllamaJudge, check_citations
 from .reasoners import (
-    META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, SMALL_TALK_REPLY, AnswerContext, HeuristicReasoner, PlanContext,
+    META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, SMALL_TALK_REPLY, SOURCE_LIST_PATTERN,
+    AnswerContext, HeuristicReasoner, PlanContext,
     Reasoner, _keywords, comparison_subjects, subject_sources,
 )
 from .state import PlanStep, ResearchState, Source, ToolCall
@@ -27,8 +28,6 @@ from .tools import FALLBACKS, ToolRegistry, ToolResult, tokenize
 
 # Stop the evaluator from looping once a turn has at least this many sources.
 ENOUGH_EVIDENCE = 3
-# "Which sources have you used?" and similar: answered by listing, not by a model.
-SOURCE_LIST_PATTERN = re.compile(r"\b(which|what|list|show)\b.*\bsources?\b", re.I)
 
 
 def _relevant_evidence(state: ResearchState, sources: list[Source]) -> list[Source]:
@@ -101,10 +100,11 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
     # ------------------------------------------------------------------ planner
     def planner(state: ResearchState) -> ResearchState:
         turn = sum(1 for m in state.get("messages", []) if m["role"] == "user")
-        if SMALL_TALK_PATTERN.match(state["question"]):
+        listing = SOURCE_LIST_PATTERN.fullmatch(state["question"])
+        if listing or SMALL_TALK_PATTERN.match(state["question"]):
             return {
                 "route": "answer",
-                "rationale": "Small talk, so there is nothing to research.",
+                "rationale": "List saved sources." if listing else "Small talk, so there is nothing to research.",
                 "topic": state.get("topic", ""),
                 "plan": [],
                 "turn": turn,
@@ -149,7 +149,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         if route == "answer" and steps and not META_PATTERN.search(state["question"]):
             route = "research"
             rationale += " (planner said 'answer' but listed searches; researching to be safe)"
-        about_conversation = bool(META_PATTERN.search(state["question"]) or SOURCE_LIST_PATTERN.search(state["question"]))
+        about_conversation = bool(META_PATTERN.search(state["question"]))
         # A small model also says "answer" for new questions it thinks the earlier sources cover,
         # then cites those sources for claims they don't make. Only small talk and questions about
         # the conversation itself skip research. Anything else gets the offline planner's steps.
@@ -345,11 +345,10 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             comparison=comparison,
             semantic_source_id=state.get("semantic_source_id"),
         )
-        if (route == "research" and not evidence) or (
-            route == "answer"
-            and sources and SOURCE_LIST_PATTERN.search(state["question"])
-        ):
-            # A source list and a report of missing evidence need no model.
+        if route == "answer" and SOURCE_LIST_PATTERN.fullmatch(state["question"]):
+            text = extractive.answer(ctx)
+            return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
+        if route == "research" and not evidence:
             text = heuristic.answer(ctx)
             return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
         missing = state.get("gaps", []) if comparison else []

@@ -4,7 +4,7 @@ import pytest
 
 from research_agent.cli import show_evidence
 from research_agent.config import Settings
-from research_agent.evidence import source_key
+from research_agent.evidence import source_key, turn_evidence
 from research_agent.graph import ResearchAgent
 from research_agent.reasoners import PlanDecision, PlanStepModel
 from research_agent.tools import Tool, ToolError, make_web_search
@@ -13,6 +13,16 @@ from tests.test_agent import ScriptedReasoner
 
 def hit(url, passage):
     return {"title": "Orchid report", "url": url, "snippet": passage}
+
+
+def test_reused_citations_follow_current_search_order():
+    state = {
+        "sources": [{"id": 1, "snippet": "earlier"}, {"id": 2, "snippet": "second"}],
+        "turn_source_ids": [2, 1],
+        "turn_passages": {"1": "updated"},
+    }
+    assert turn_evidence(state) == [{"id": 2, "snippet": "second"}, {"id": 1, "snippet": "updated"}]
+    assert state["sources"][0]["snippet"] == "earlier"
 
 
 @pytest.fixture

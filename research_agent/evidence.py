@@ -70,13 +70,13 @@ def source_key(url: str) -> str:
 
 
 def turn_evidence(state: ResearchState) -> list[Source]:
-    """Use current passages even when a citation number dates back to an earlier turn."""
-    wanted = set(state.get("turn_source_ids", []))
+    """Use this turn's retrieval order and passages even for reused citation numbers."""
+    sources = {s["id"]: s for s in state.get("sources", [])}
     passages = state.get("turn_passages", {})
     return [
-        {**s, "snippet": passages.get(str(s["id"]), s["snippet"])}
-        for s in state.get("sources", [])
-        if s["id"] in wanted
+        {**sources[i], "snippet": passages.get(str(i), sources[i]["snippet"])}
+        for i in state.get("turn_source_ids", [])
+        if i in sources
     ]
 
 

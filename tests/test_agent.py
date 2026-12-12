@@ -303,6 +303,25 @@ def test_source_listing_is_exact(settings):
     assert "Sources:" not in answer, "no duplicate footer under the list"
 
 
+def test_source_list_needs_no_model_even_before_research(settings):
+    agent = make_agent(settings, BrokenReasoner())
+    empty = agent.ask("t", "List your sources.")
+    assert not empty["errors"] and not empty["tool_log"]
+    assert "no sources" in empty["answer"].lower()
+    first = agent.ask("t", "What is LangGraph?")
+    listing = agent.ask("t", "Which sources did you cite in that answer?")
+    assert not listing["errors"] and not listing["tool_log"]
+    assert listing["topic"] == first["topic"]
+    assert "LangGraph" in listing["answer"]
+
+
+def test_new_question_about_sources_is_researched(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    state = agent.ask("t", "What sources of inventory errors occur in manufacturing?")
+    assert state["route"] == "research" and state["tool_log"]
+
+
 def test_tool_failures_are_reported_even_if_the_model_omits_them(settings):
     failing = Settings(**{**settings.__dict__, "offline": False, "fail_tools": frozenset({"web_search", "wikipedia"})})
     agent = make_agent(failing, reasoner=ScriptedReasoner([], ["LangGraph is a library [1]."]))

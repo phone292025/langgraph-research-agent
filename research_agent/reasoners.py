@@ -281,10 +281,19 @@ class OllamaReasoner:
 # A question about the conversation itself. "Summarize" alone isn't enough: "Summarize how
 # checkpoints work" is a new question, so summarizing must point back at the conversation.
 META_PATTERN = re.compile(
-    r"\b(recap|so far|remind me|what (?:sources|did (?:you|we))|which sources|list (?:the |your )?sources"
+    r"\b(recap|so far|remind me|what did (?:you|we)"
     r"|summari[sz]e (?:(?:our|the|this|that|your) (?:conversation|chat|discussion|research|findings|answers?)"
     r"|what (?:we|you)|everything)"
     r"|summari[sz]e(?: (?:it|that|this))?\s*[.!?]*\s*$)",
+    re.I,
+)
+# Match the entire request. "What sources of inventory errors ..." needs research.
+SOURCE_LIST_PATTERN = re.compile(
+    r"\s*(?:please\s+)?(?:what|which|list|show(?: me)?)\s+(?:(?:are|were) )?"
+    r"(?:(?:the|your|our) )?sources?"
+    r"(?: (?:did you (?:use|cite)|(?:have you|you(?:'ve)?) (?:used|cited)))?"
+    r"(?: so far| (?:in|for|from) (?:that|this|(?:your|the) (?:last|previous)) (?:answer|reply|response))?"
+    r"\s*[.?!]*\s*",
     re.I,
 )
 # "Which sources did you cite in that answer?" asks about the last answer, not the whole thread.
@@ -460,7 +469,7 @@ class HeuristicReasoner:
                 steps=[],
             )
 
-        if ctx.iteration == 0 and ctx.known_sources and META_PATTERN.search(q):
+        if ctx.iteration == 0 and (SOURCE_LIST_PATTERN.fullmatch(q) or (ctx.known_sources and META_PATTERN.search(q))):
             return PlanDecision(
                 action="answer",
                 rationale="The question asks about earlier turns, so the stored conversation and sources answer it.",
@@ -543,19 +552,28 @@ class HeuristicReasoner:
         return lines
 
     def _summary_lines(self, ctx: AnswerContext) -> list[str]:
-        # Rank sources by how many question terms (plus topic terms) their title and best
-        # sentences share. The title counts because a section heading such as "Evaluating RAG"
-        # is often the only place the question's words appear. Ties keep retrieval order.
         q_terms = set(tokenize(ctx.question)) | set(tokenize(ctx.topic))
+        # For a direct hybrid search, preserve the fused ranking. Re-sorting by
+        # word count can put a passing mention ahead of the actual answer.
+        hybrid = ctx.semantic_source_id is not None and all(s["tool"] == "doc_search" for s in ctx.evidence)
+        covered: set[str] = {"use", "used", "using"}
         ranked = []
         for rank, s in enumerate(ctx.evidence):
             semantic = s["id"] == ctx.semantic_source_id
-            passage = s["snippet"] if semantic else _relevant_sentences(s["snippet"], q_terms)
-            overlap = len((set(tokenize(passage)) | set(tokenize(s["title"]))) & q_terms)
-            # The evaluator also admits the best semantic match for a paraphrase.
-            # Keep it even when a weaker keyword match has nonzero overlap.
-            ranked.append((overlap, rank, s["id"], passage or _first_sentences(s["snippet"])))
-        ranked.sort(key=lambda r: (-r[0], r[1]))
+            passage = s["snippet"]
+            if not semantic:
+                passage = _relevant_sentences(passage, q_terms) or _first_sentences(passage)
+            # The heading can be the only place the subject is named.
+            matched = q_terms.intersection(tokenize(s["title"] + " " + passage))
+            if hybrid:
+                # Always keep the leader and the best semantic match. Extra
+                # sections should address another part of the question.
+                if rank and not semantic and matched <= covered:
+                    continue
+                covered.update(matched)
+            ranked.append((len(matched), rank, s["id"], passage))
+        if not hybrid:
+            ranked.sort(key=lambda r: (-r[0], r[1]))
         # Reserve a slot even when six keyword matches would crowd it out.
         for i, row in enumerate(ranked[6:], start=6):
             if row[2] == ctx.semantic_source_id:
@@ -574,6 +592,8 @@ class HeuristicReasoner:
         q = ctx.question.lower()
         past = [m for m in ctx.history if m["role"] == "assistant"]
         if "source" in q:
+            if not ctx.evidence:
+                return "I've collected no sources in this conversation yet."
             if past and LAST_ANSWER_PATTERN.search(q):
                 body = past[-1]["content"].split("\n\nSources:")[0]
                 cited = {int(n) for n in re.findall(r"\[(\d+)\]", body)}
