@@ -199,22 +199,23 @@ def test_bm25_mode_never_contacts_ollama(monkeypatch, tmp_path):
     assert registry.retrieval_note == "BM25"
 
 
+class EmbeddingReply:
+    def __init__(self, n):
+        self.n = n
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"embeddings": [[1.0, 0.0]] * self.n}
+
+
 def test_embedder_caches_vectors_on_disk(monkeypatch, tmp_path):
     calls = []
 
-    class Reply:
-        def __init__(self, n):
-            self.n = n
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"embeddings": [[1.0, 0.0]] * self.n}
-
     def post(url, json=None, timeout=None):
         calls.append(json["input"])
-        return Reply(len(json["input"]))
+        return EmbeddingReply(len(json["input"]))
 
     monkeypatch.setattr(SESSION, "post", post)
     OllamaEmbedder("nomic-embed-text", "http://x", str(tmp_path)).embed_documents(["a", "b"])
@@ -233,3 +234,85 @@ def test_a_short_end_of_page_joins_the_passage_before_it():
     passages = LocalDocIndex.split_page(page, 180)
     assert len(passages) == 1
     assert passages[0].endswith("the perihelion of quasar zeta")
+
+
+def test_passage_keeps_the_match_after_a_long_introduction(tmp_path):
+    intro = "Background " * 70
+    (tmp_path / "notes.md").write_text(
+        f"## Operations\n{intro}ends. Dr. Rivera recommends monthly calibration. Record the date."
+    )
+    hit = LocalDocIndex(str(tmp_path)).search("calibration", 1)[0]
+    assert "Dr. Rivera recommends monthly calibration." in hit["snippet"]
+    assert len(hit["snippet"]) <= 600
+
+
+def test_match_near_end_of_one_long_sentence_survives_clipping(tmp_path):
+    text = "background " * 100 + "check the cobalt gauge before starting."
+    (tmp_path / "notes.md").write_text(text)
+    hit = LocalDocIndex(str(tmp_path)).search("cobalt gauge", 1)[0]
+    assert "check the cobalt gauge before starting." in hit["snippet"]
+    assert len(hit["snippet"]) <= 600
+
+
+def test_repeat_query_reuses_embedding_only_within_one_index(tmp_path, monkeypatch):
+    calls = []
+
+    def post(url, json, timeout):
+        texts = json["input"]
+        calls.extend(t for t in texts if t.startswith("search_query: "))
+        return EmbeddingReply(len(texts))
+
+    monkeypatch.setattr(SESSION, "post", post)
+    kb = write_docs(tmp_path)
+    index = LocalDocIndex(kb, embedder=OllamaEmbedder("model", "http://x"))
+    first = index.search("warehouse", 1)
+    first[0]["snippet"] = "changed by caller"
+    again = index.search("warehouse", 2)
+    assert len(again) == 2 and "bin locations" in again[0]["snippet"]
+    index.search("restart", 1)
+    LocalDocIndex(kb, embedder=OllamaEmbedder("other", "http://x")).search("warehouse", 1)
+    assert calls == ["search_query: warehouse", "search_query: restart", "search_query: warehouse"]
+
+
+def test_semantic_ties_at_threshold_preserve_document_order(tmp_path):
+    class Tied(FakeEmbedder):
+        def embed_documents(self, texts):
+            return [array("f", values) for values in ([1, 0], [0, 1], [1, 0])]
+
+        def embed_query(self, text):
+            return array("f", [1, 0])
+
+    index = LocalDocIndex(write_docs(tmp_path), embedder=Tied(), min_similarity=1.0)
+    hits = index.search("unseen", 3)
+    assert [h["title"] for h in hits] == ["Notes: Checkpointers", "Notes: WMS"]
+    assert [h.get("best_semantic_match") for h in hits] == [True, None]
+
+
+def test_one_document_cannot_crowd_out_a_top_semantic_alternative(tmp_path):
+    (tmp_path / "book.md").write_text(
+        "## One\nStorage storage storage.\n## Two\nStorage storage.\n## Three\nStorage."
+    )
+    (tmp_path / "guide.md").write_text("## Backup\nKeep an archival copy.")
+
+    class Ranked(FakeEmbedder):
+        def embed_documents(self, texts):
+            return [_normalize([1, x]) for x in (0, 1, 4, 1.2)]
+
+        def embed_query(self, text):
+            return array("f", [1, 0])
+
+    index = LocalDocIndex(str(tmp_path), embedder=Ranked(), min_similarity=0.6)
+    assert [h["title"] for h in index.search("storage", 3)] == ["Book: One", "Book: Two", "Guide: Backup"]
+    assert index.search("storage", 1)[0]["title"] == "Book: One"
+
+
+def test_incompatible_embeddings_fall_back_instead_of_scoring_partial_vectors(tmp_path):
+    class WrongDimensions(FakeEmbedder):
+        def embed_query(self, text):
+            return array("f", [1.0])
+
+    index = LocalDocIndex(write_docs(tmp_path), embedder=WrongDimensions())
+    hits = index.search("recursion limit", 3)
+    assert [hit["title"] for hit in hits] == ["Notes: Recursion limit"]
+    assert index.mode == "bm25"
+    assert index.embed_error

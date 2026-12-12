@@ -22,14 +22,15 @@ import re
 import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import requests
 
 from .config import Settings
-from .embeddings import EmbeddingError, OllamaEmbedder, cosine, embedder_available
-from .evidence import web_url_parts
+from .embeddings import EmbeddingError, OllamaEmbedder, embedder_available
+from .evidence import passage_sentences, web_url_parts
 
 USER_AGENT = "langgraph-research-assistant/0.1 (educational project)"
 HTTP_TIMEOUT = 10  # seconds
@@ -73,6 +74,7 @@ _SUFFIXES = (
 )
 
 
+@lru_cache(maxsize=16384)
 def stem(word: str) -> str:
     for suffix, repl in _SUFFIXES:
         if word.endswith(suffix) and len(word) - len(suffix) >= 3:
@@ -91,9 +93,12 @@ def tokenize(text: str, stemmed: bool = True) -> list[str]:
 FOOTNOTE = re.compile(r"\s*\[(?:\d+|[a-z]|citation needed|note \d+|nb \d+)\]", re.I)
 
 
+def _clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", FOOTNOTE.sub("", text or "")).strip()
+
+
 def _clean(text: str, limit: int = 600) -> str:
-    text = FOOTNOTE.sub("", text or "")
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _clean_text(text)
     return text if len(text) <= limit else text[: limit - 3].rsplit(" ", 1)[0] + "..."
 
 
@@ -180,22 +185,49 @@ class _Chunk:
     length: int
 
 
-def _best_passage(text: str, q_terms: set[str], window: int = 3) -> str:
-    """Pick the run of ``window`` sentences that mentions the most query terms.
+def _sentence_slices(sentence: str, limit: int) -> Iterator[str]:
+    """Overlap cuts in long PDF text so a phrase spanning a cut can still match."""
+    width = limit - 4  # room for both ellipses
+    for start in range(0, len(sentence), width // 2):
+        end = start + width
+        part = sentence[start:end]
+        if start:
+            part = "… " + part.split(" ", 1)[-1]
+        if end < len(sentence):
+            part = part.rsplit(" ", 1)[0] + " …"
+        yield part
+        if end >= len(sentence):
+            break
 
-    Book pages are long, so returning the first 600 characters of a page often misses
-    the part that matched. This finds the matching part instead.
-    """
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text)) if s]
-    if len(sentences) <= window:
-        return _clean(text)
-    best_i, best_score = 0, -1
-    for i in range(len(sentences) - window + 1):
-        toks = set(tokenize(" ".join(sentences[i : i + window])))
-        score = len(toks & q_terms)
-        if score > best_score:
-            best_i, best_score = i, score
-    return _clean(" ".join(sentences[best_i : best_i + window]))
+
+def _best_passage(text: str, q_terms: set[str], window: int = 3, limit: int = 600) -> str:
+    """Score only text the reader will see, preferring complete sentences."""
+    text = _clean_text(text)
+    sentences = passage_sentences(text)
+    if len(sentences) <= window and len(text) <= limit:
+        return text
+
+    matches = [q_terms.intersection(tokenize(s)) if len(s) <= limit else set() for s in sentences]
+    best, score = "", (-1, 0)
+    for i, sentence in enumerate(sentences):
+        if len(sentence) > limit:
+            for part in _sentence_slices(sentence, limit):
+                candidate = (len(q_terms.intersection(tokenize(part))), 0)
+                if candidate > score:
+                    best, score = part, candidate
+            continue
+
+        covered = set()
+        size = 0
+        for j in range(i, min(i + window, len(sentences))):
+            size += len(sentences[j]) + (j > i)
+            if size > limit:
+                break
+            covered.update(matches[j])
+            candidate = (len(covered), j - i + 1)
+            if candidate > score:
+                best, score = " ".join(sentences[i:j + 1]), candidate
+    return best
 
 
 # PDF outline sections that are front or back matter, not content.
@@ -243,7 +275,9 @@ class LocalDocIndex:
         self.embedder = embedder
         self.min_similarity = min_similarity
         self.embed_error = ""
-        self._vectors: list | None = None
+        self._vectors = None
+        # Keep recent questions in this index only. Failed calls are never cached.
+        self._embed_query = lru_cache(maxsize=128)(embedder.embed_query) if embedder else None
         self._lock = threading.Lock()
         self._load_dir(Path(kb_dir))
         for raw in extra_paths:
@@ -395,23 +429,34 @@ class LocalDocIndex:
 
     def _semantic(self, query: str) -> list[int]:
         """Chunk indexes whose embedding is close enough to the query's, best first."""
-        if self.embedder is None:
+        if self.embedder is None or self._embed_query is None:
             return []
         try:
+            import numpy as np  # BM25-only runs don't need the numerical stack
+
             with self._lock:  # the researcher runs searches in parallel; embed the chunks once
                 embedder = self.embedder
                 if embedder is None:  # another search fell back to BM25 while this one waited
                     return []
                 if self._vectors is None:
-                    self._vectors = embedder.embed_documents([f"{c.title}\n{c.text}" for c in self.chunks])
-            q = embedder.embed_query(query)
-        except EmbeddingError as exc:
+                    docs = embedder.embed_documents([f"{c.title}\n{c.text}" for c in self.chunks])
+                    matrix = np.asarray(docs, dtype=np.float32)
+                    if matrix.ndim != 2 or len(matrix) != len(self.chunks) or not matrix.shape[1]:
+                        raise EmbeddingError("invalid document embedding dimensions")
+                    if not np.isfinite(matrix).all():
+                        raise EmbeddingError("invalid document embeddings")
+                    self._vectors = matrix
+            q = self._embed_query(query)
+            if len(q) != self._vectors.shape[1] or not np.isfinite(q).all():
+                raise EmbeddingError("query embedding incompatible with document embeddings")
+            # Normalized rows: one dot product per chunk, accumulated in double precision.
+            sims = np.einsum("ij,j->i", self._vectors, q, dtype=np.float64)
+        except (EmbeddingError, ImportError, ValueError) as exc:
             self._disable_embeddings(exc)
             return []
-        sims = [(cosine(q, v), i) for i, v in enumerate(self._vectors)]
-        sims = [s for s in sims if s[0] >= self.min_similarity]
-        sims.sort(key=lambda x: x[0], reverse=True)
-        return [i for _, i in sims[: self.SEMANTIC_CANDIDATES]]
+        eligible = np.flatnonzero(sims >= self.min_similarity)
+        order = np.argsort(-sims[eligible], kind="stable")
+        return eligible[order[: self.SEMANTIC_CANDIDATES]].tolist()
 
     def search(self, query: str, k: int) -> list[dict]:
         q_terms = set(tokenize(query))
@@ -427,22 +472,39 @@ class LocalDocIndex:
                 for rank, i in enumerate(ranking):
                     fused[i] = fused.get(i, 0.0) + 1.0 / (self.RRF_K + rank + 1)
             ranked = sorted(fused, key=lambda i: fused[i], reverse=True)
-        results, seen_urls = [], set()
+        selected, seen_urls = [], set()
         for i in ranked:
             c = self.chunks[i]
             if c.url in seen_urls:  # one passage per page or section
                 continue
             seen_urls.add(c.url)
-            item: dict = {"title": c.title, "url": c.url, "snippet": _best_passage(c.text, q_terms)}
+            selected.append(i)
+            if len(selected) == k:
+                break
+
+        # A long document can fill every slot with different pages. Reserve the
+        # last slot for another file only if it ranks in the semantic top k.
+        if semantic and len(selected) == k and k > 1 and selected[-1] not in semantic:
+            files = {url.partition("#")[0] for url in seen_urls}
+            if len(files) == 1:
+                for i in semantic[:k]:
+                    if self.chunks[i].url.partition("#")[0] not in files:
+                        selected[-1] = i
+                        break
+
+        results = []
+        for i in selected:
+            c = self.chunks[i]
+            item: dict = {"title": c.title, "url": c.url}
             if semantic and i == semantic[0]:
                 item["best_semantic_match"] = True
                 # The embedding describes the entire chunk. A three-sentence
                 # keyword window can omit the answer to a paraphrased question.
                 if len(c.text) <= self.SEMANTIC_PASSAGE_LIMIT:
                     item["snippet"] = _clean(c.text, limit=self.SEMANTIC_PASSAGE_LIMIT)
+            if "snippet" not in item:
+                item["snippet"] = _best_passage(c.text, q_terms)
             results.append(item)
-            if len(results) == k:
-                break
         return results
 
 
