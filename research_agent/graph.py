@@ -128,8 +128,16 @@ class ResearchAgent:
             # answer; the heuristic only copies source sentences, so the free check is enough.
             resolved = "model" if isinstance(reasoner, OllamaReasoner) else "lexical"
             self.settings = self.settings.with_overrides(verify=resolved)
-        self.checkpointer = checkpointer or open_checkpointer(self.settings.db_path)
+        self._owns_checkpointer = checkpointer is None
+        self.checkpointer = open_checkpointer(self.settings.db_path) if self._owns_checkpointer else checkpointer
         self.graph = build_graph(self.reasoner, self.registry, self.settings, self.checkpointer)
+
+    def __enter__(self) -> ResearchAgent:
+        return self
+
+    def __exit__(self, *_):
+        if self._owns_checkpointer:
+            self.checkpointer.conn.close()
 
     def _config(self, thread_id: str) -> dict:
         # Each research round runs three nodes (planner, researcher, evaluator), then the
@@ -160,7 +168,11 @@ class ResearchAgent:
         return self.graph.get_state(self._config(thread_id)).values or {}
 
     def threads(self) -> list[str]:
-        seen: dict[str, None] = {}
-        for cp in self.checkpointer.list(None):
-            seen.setdefault(cp.config["configurable"]["thread_id"], None)
-        return list(seen)
+        if isinstance(self.checkpointer, SqliteSaver):
+            # Avoid decoding every snapshot of every conversation just to list IDs.
+            with self.checkpointer.lock:
+                self.checkpointer.setup()
+                return [row[0] for row in self.checkpointer.conn.execute(
+                    "SELECT thread_id FROM checkpoints GROUP BY thread_id ORDER BY MAX(checkpoint_id) DESC"
+                )]
+        return list(dict.fromkeys(cp.config["configurable"]["thread_id"] for cp in self.checkpointer.list(None)))

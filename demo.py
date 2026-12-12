@@ -36,28 +36,25 @@ def main() -> int:
     settings = load_settings()
 
     banner(f"1. Multi-step research question  (thread '{thread}')")
-    agent = ResearchAgent(settings)
-    ask(agent, thread, "What is LangGraph and how does it keep state between steps?")
+    with ResearchAgent(settings) as agent:
+        ask(agent, thread, "What is LangGraph and how does it keep state between steps?")
 
-    banner("2. Follow-up that depends on the previous turn")
-    ask(agent, thread, "How does it compare to a plain ReAct loop?")
+        banner("2. Follow-up that depends on the previous turn")
+        ask(agent, thread, "How does it compare to a plain ReAct loop?")
 
     banner("3. Restart: a new agent object loads the same thread from SQLite")
-    agent.checkpointer.conn.close()
-    del agent
-    agent = ResearchAgent(settings)
-    restored = agent.state(thread)
-    print(f"restored {len(restored['messages'])} messages and {len(restored['sources'])} sources; topic = '{restored['topic']}'")
+    with ResearchAgent(settings.with_overrides(fail_tools=frozenset({"web_search"}))) as outage:
+        restored = outage.state(thread)
+        print(f"restored {len(restored['messages'])} messages and {len(restored['sources'])} sources; topic = '{restored['topic']}'")
 
-    banner("4. web_search outage: the researcher falls back to other tools")
-    outage = ResearchAgent(settings.with_overrides(fail_tools=frozenset({"web_search"})))
-    ask(outage, thread, "What are its main limitations?")
+        banner("4. Local search" if settings.offline else "4. Simulated web_search outage with fallback")
+        ask(outage, thread, "What are its main limitations?")
 
-    banner("5. Recap from memory (no tool calls)")
-    ask(outage, thread, "Which sources have you used so far?")
+        banner("5. Source list from memory (no tool calls)")
+        ask(outage, thread, "Which sources have you used so far?")
 
-    banner("All sources in this thread")
-    show_sources(outage.state(thread))
+        banner("All sources in this thread")
+        show_sources(outage.state(thread))
     return 0
 
 

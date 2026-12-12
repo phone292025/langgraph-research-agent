@@ -35,6 +35,7 @@ completes, so a run stopped by a timeout can be resumed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -43,7 +44,7 @@ from datetime import datetime
 from pathlib import Path
 
 from research_agent.config import PROJECT_ROOT, load_settings
-from research_agent.graph import ResearchAgent, open_checkpointer
+from research_agent.graph import ResearchAgent
 from research_agent.grounding import ABSTENTION, OllamaJudge, is_assertion, lexical_support, split_sentences
 from research_agent.evidence import turn_evidence
 from research_agent.reasoners import OllamaReasoner
@@ -188,8 +189,22 @@ def finish_row(row: dict) -> dict:
 
 
 def load_partial(path: Path) -> tuple[dict, list[dict]]:
+    if not path.name.endswith(".partial.jsonl") or path.is_symlink():
+        raise ValueError("expected a .partial.jsonl results file")
+    if result_path(path).exists():
+        raise ValueError(f"completed results already exist at {result_path(path)}")
     lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines or not all(isinstance(row, dict) for row in lines):
+        raise ValueError("empty or invalid partial results")
+    if not {"llm", "verify_arg", "label", "limit", "judge_check"} <= lines[0].keys():
+        raise ValueError("missing run settings")
+    if not isinstance(lines[0]["limit"], int) or lines[0]["limit"] < 0:
+        raise ValueError("invalid case limit")
     return lines[0], lines[1:]
+
+
+def result_path(partial: Path) -> Path:
+    return partial.with_name(partial.name.removesuffix(".partial.jsonl") + ".json")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,14 +212,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="ollama", choices=["ollama", "heuristic"])
-    ap.add_argument("--verify", default=None, help="responder citation check: auto, off, lexical or model")
+    ap.add_argument("--verify", choices=["auto", "off", "lexical", "model"])
     ap.add_argument("--judge-only", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--label", default="", help="added to the results file name")
     ap.add_argument("--resume", type=Path, help="a .partial.jsonl file from a stopped run")
     args = ap.parse_args(argv)
 
-    header, rows = load_partial(args.resume) if args.resume else ({}, [])
+    if args.limit < 0 or any(c in args.label for c in "/\\"):
+        ap.error("use a nonnegative limit and a label without path separators")
+    try:
+        header, rows = load_partial(args.resume) if args.resume else ({}, [])
+    except (ValueError, OSError) as exc:
+        ap.error(f"cannot resume: {exc}")
     if header:  # a resumed run keeps the settings it started with
         args.llm, args.verify, args.label, args.limit = header["llm"], header["verify_arg"], header["label"], header["limit"]
 
@@ -212,40 +232,56 @@ def main(argv: list[str] | None = None) -> int:
     ok, reason = OllamaReasoner.available(base.ollama_model, base.ollama_url)
     judge = OllamaJudge(base.ollama_model, base.ollama_url) if ok else None
     print(f"judge: {judge.version if judge else 'none (' + reason + ')'}")
-    if args.judge_only and judge is None:
-        print("--judge-only needs the judge, and it isn't available.")
+    if header and bool(header["judge_check"]) != bool(judge):
+        ap.error("cannot mix judged and unjudged rows on resume")
+    if judge is None and (args.judge_only or args.llm == "ollama" or (args.verify or base.verify) == "model"):
+        print("This run requires the requested Ollama model.")
         return 1
 
     judge_report = header.get("judge_check") if header else (check_judge(judge) if judge else None)
     if args.judge_only:
-        return 0
+        return int(judge_report["agree"] != judge_report["total"])
 
     data = json.loads(QUALITY_CASES.read_text(encoding="utf-8"))
     cases = data["cases"][: args.limit or None]
-    done = {r["id"] for r in rows}
+    done = [r.get("id") for r in rows]
+    if done != [c["id"] for c in cases[:len(rows)]]:
+        ap.error("partial results do not match the current cases")
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        overrides = {"offline": True, "llm_mode": args.llm, "db_path": str(Path(tmp) / "quality.sqlite")}
-        if args.verify:
-            overrides["verify"] = args.verify
-        settings = load_settings(**overrides)
-        agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
+    with tempfile.TemporaryDirectory() as tmp, ResearchAgent(base.with_overrides(
+        offline=True, llm_mode=args.llm, verify=args.verify, db_path=str(Path(tmp) / "quality.sqlite"),
+        embedding_cache_dir=base.cache_dir,
+    )) as agent:
+        settings = agent.settings
         verify = agent.settings.verify
         print(f"reasoner: {agent.reasoner_label} | verify: {verify}")
+        if agent.reasoner.name != args.llm:
+            return 1
+        run_settings = {
+            "judge": judge.version if judge else None, "verify": verify,
+            "retrieval": agent.registry.retrieval_note, "min_similarity": settings.min_similarity,
+            "max_results": settings.max_results, "max_iterations": settings.max_iterations,
+            "cases": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
+            "documents": hashlib.sha256(repr((settings.kb_dir, settings.extra_docs)).encode()).hexdigest(),
+        }
         if args.resume:
+            if header.get("run_settings", run_settings) != run_settings:
+                ap.error("case set, judge or retrieval settings changed since this run started")
             partial = args.resume
             print(f"resuming: {len(done)} of {len(cases)} cases already done")
         else:
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             partial = RESULTS_DIR / f"quality-{args.llm}-{verify}{'-' + args.label if args.label else ''}-{stamp}.partial.jsonl"
             header = {
                 "llm": args.llm,
                 "verify_arg": args.verify,
                 "label": args.label,
                 "limit": args.limit,
+                "run_settings": run_settings,
                 "judge_check": judge_report and {k: judge_report[k] for k in ("agree", "total")},
             }
-            partial.write_text(json.dumps(header) + "\n", encoding="utf-8")
+            with partial.open("x", encoding="utf-8") as f:
+                f.write(json.dumps(header) + "\n")
         try:
             for i, case in enumerate(cases):
                 if case["id"] in done:
@@ -257,15 +293,13 @@ def main(argv: list[str] | None = None) -> int:
                 if judge:
                     flag = {True: "ok", False: "FAIL", None: "abst"}[row["faithful"] if row["relevant"] else False]
                 print(f"  [{i + 1:2}/{len(cases)}] {flag:4} {row['id']:16} claims={len(row['claims'])} {row['seconds']}s")
-                rows.append(finish_row(row))
+                finished = finish_row(row)
                 with partial.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(row) + "\n")
+                    f.write(json.dumps(finished) + "\n")
+                rows.append(finished)
         except BaseException:
             print(f"\nstopped; {len(rows)} finished cases are saved. Resume with: python -m eval.quality --resume {partial}")
             raise
-        finally:
-            # On Windows an open SQLite file can't be deleted with the temporary folder.
-            agent.checkpointer.conn.close()
 
     summary = summarize(rows, judged=judge is not None)
     print(f"\nquality cases v{data['version']} | reasoner: {agent.reasoner_label} | verify: {verify}")
@@ -280,11 +314,12 @@ def main(argv: list[str] | None = None) -> int:
             if not r["relevant"]:
                 print(f"  NOT RELEVANT {r['id']}: {r['relevance_reason']}")
 
-    out = Path(str(partial).replace(".partial.jsonl", ".json"))
-    out.write_text(
-        json.dumps(
+    out = result_path(partial)
+    with out.open("x", encoding="utf-8") as f:
+        json.dump(
             {
                 "cases_version": data["version"],
+                "run_settings": run_settings,
                 "reasoner": agent.reasoner_label,
                 "model": settings.ollama_model if args.llm == "ollama" else None,
                 "verify": verify,
@@ -293,10 +328,8 @@ def main(argv: list[str] | None = None) -> int:
                 "summary": summary,
                 "rows": rows,
             },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+            f, indent=2,
+        )
     partial.unlink()
     print(f"\nresults: {out}")
     return 0

@@ -19,6 +19,7 @@ eval/quality.py scores it.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -26,7 +27,7 @@ import tempfile
 from pathlib import Path
 
 from research_agent.config import load_settings
-from research_agent.graph import ResearchAgent, open_checkpointer
+from research_agent.graph import ResearchAgent
 from research_agent.grounding import ABSTENTION, is_assertion, split_sentences
 from research_agent.tools import ToolRegistry
 
@@ -127,24 +128,29 @@ def main() -> int:
     data = json.loads(CASES.read_text(encoding="utf-8"))
     # Offline heuristic by default so runs are free and repeatable.
     # Pass --llm ollama to score the local model instead.
-    llm_mode = sys.argv[sys.argv.index("--llm") + 1] if "--llm" in sys.argv else "heuristic"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--llm", choices=["heuristic", "ollama"], default="heuristic")
+    parser.add_argument("--end-to-end", action="store_true")
+    args = parser.parse_args()
+    base = load_settings()
 
     with tempfile.TemporaryDirectory() as tmp:
-        settings = load_settings(offline=True, llm_mode=llm_mode, db_path=str(Path(tmp) / "eval.sqlite"))
-        agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
-        print(f"reasoner: {agent.reasoner_label} | citation check: {agent.settings.verify}")
+        settings = base.with_overrides(offline=True, llm_mode=args.llm, db_path=str(Path(tmp) / "eval.sqlite"),
+                                       embedding_cache_dir=base.cache_dir)
         has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
 
-        try:
-            end_to_end = "--end-to-end" in sys.argv
+        with ResearchAgent(settings) as agent:
+            print(f"reasoner: {agent.reasoner_label} | citation check: {agent.settings.verify}")
+            if agent.reasoner.name != args.llm:
+                return 1
+            end_to_end = args.end_to_end
             if end_to_end:
                 r_scores, r_fail = eval_answer_sources(data["retrieval"], agent, has_book)
             else:
                 r_scores, r_fail = eval_retrieval(data["retrieval"], agent.registry, has_book)
             c_pass, c_total, c_fail = eval_conversations(data["conversations"], agent)
-        finally:
-            # On Windows an open SQLite file can't be deleted with the temporary folder.
-            agent.checkpointer.conn.close()
+            if agent.registry.retrieval_warning:
+                r_fail.append(agent.registry.retrieval_warning)
 
     print(f"eval cases v{data['version']} | book indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
     for kind, (ok, total) in r_scores.items():

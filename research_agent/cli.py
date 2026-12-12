@@ -10,6 +10,8 @@ Inside the chat: /sources, /evidence [number], /history, /state, /threads, /thre
 from __future__ import annotations
 
 import argparse
+import os
+import sqlite3
 import sys
 import textwrap
 
@@ -19,6 +21,8 @@ from .graph import ResearchAgent
 from .grounding import split_claims
 
 DIM, BOLD, CYAN, YELLOW, RED, GREEN, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m", "\033[0m"
+if not sys.stdout.isatty() or "NO_COLOR" in os.environ:
+    DIM = BOLD = CYAN = YELLOW = RED = GREEN = RESET = ""
 
 
 def _short(text: str, n: int = 70) -> str:
@@ -155,17 +159,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llm", choices=["auto", "ollama", "heuristic"], help="which reasoner to use")
     parser.add_argument("--quiet", action="store_true", help="hide the per-node trace")
     args = parser.parse_args(argv)
+    for option in ("thread", "ask"):
+        value = getattr(args, option)
+        if value is not None and not value.strip():
+            print(f"--{option} cannot be blank", file=sys.stderr)
+            return 2
 
     try:
         settings = load_settings(offline=args.offline, llm_mode=args.llm)
     except ValueError as exc:
         print(f"settings error: {exc}", file=sys.stderr)
         return 2
-    agent = ResearchAgent(settings)
+    try:
+        with ResearchAgent(settings) as agent:
+            return _chat(agent, args)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"Unable to run session: {exc}", file=sys.stderr)
+        return 1
+
+
+def _chat(agent: ResearchAgent, args: argparse.Namespace) -> int:
     thread = args.thread
     on_event = None if args.quiet else print_event
 
-    print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(agent.registry.names)} | docs: {agent.registry.docs_summary}{RESET}")
+    print(f"{DIM}reasoner: {agent.reasoner_label} | tools: {', '.join(n for n in agent.registry.names if agent.registry.usable(n))} | docs: {agent.registry.docs_summary}{RESET}")
     print(f"{DIM}doc_search: {agent.registry.retrieval_note} | citation check: {agent.settings.verify}{RESET}")
     for err in agent.registry.load_errors:
         print(f"{YELLOW}warning: {err}{RESET}")

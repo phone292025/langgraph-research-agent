@@ -138,3 +138,53 @@ def test_a_stopped_run_saves_finished_cases_and_resumes(monkeypatch, tmp_path):
     [result] = tmp_path.glob("*.json")
     assert [r["id"] for r in json.loads(result.read_text(encoding="utf-8"))["rows"]] == [first, *resumed]
     assert not partial.exists()
+
+
+def test_resume_rejects_wrong_filename_without_changing_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    source = tmp_path / "important.json"
+    data = json.dumps({"llm": "heuristic", "verify_arg": "off", "limit": 1, "label": ""})
+    source.write_text(data)
+    with pytest.raises(SystemExit) as exc:
+        quality.main(["--resume", str(source)])
+    assert exc.value.code == 2
+    assert source.read_text() == data
+
+
+def test_resume_rejects_existing_final_output(tmp_path):
+    partial = tmp_path / "run.partial.jsonl"
+    partial.write_text('{"llm": "heuristic"}')
+    final = tmp_path / "run.json"
+    final.write_text("keep")
+    with pytest.raises(ValueError, match="already exist"):
+        quality.load_partial(partial)
+    assert final.read_text() == "keep"
+
+
+def test_eval_does_not_pass_a_requested_model_run_on_a_fallback(tmp_path, monkeypatch):
+    from eval import run_eval
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    monkeypatch.setattr("sys.argv", ["run_eval", "--llm", "ollama"])
+    monkeypatch.setattr(run_eval, "CASES", tmp_path / "cases.json")
+    run_eval.CASES.write_text(json.dumps({"version": 1, "retrieval": [], "conversations": []}))
+    assert run_eval.main() != 0
+
+
+def test_quality_model_run_refuses_silent_fallback(monkeypatch, tmp_path):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    assert quality.main(["--llm", "ollama", "--limit", "1"]) != 0
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_judge_only_signals_disagreement(monkeypatch):
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (True, "ok")))
+    monkeypatch.setattr(quality, "check_judge", lambda judge: {"agree": 19, "total": 20})
+    assert quality.main(["--judge-only"]) != 0

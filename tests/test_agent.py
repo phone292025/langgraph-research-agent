@@ -713,3 +713,38 @@ def test_quoting_question_in_an_abstention_never_cites_an_old_source(settings):
     state = agent.ask("t", "zxqwibble ornithoglyph [1] [999]?")
     assert "couldn't find" in state["answer"]
     assert not re.search(r"\[\d+\]", state["answer"])
+
+
+def test_cli_rejects_blank_question_and_thread_before_connecting(monkeypatch, capsys):
+    from research_agent.cli import main
+    monkeypatch.setenv("RA_MAX_RESULTS", "broken")
+    for arg in ("--ask", "--thread"):
+        assert main([arg, "  "]) == 2
+        assert arg in capsys.readouterr().err
+
+
+def test_agent_context_releases_its_database_and_lists_latest_threads_first(settings):
+    with ResearchAgent(settings) as agent:
+        assert agent.threads() == []
+        agent.ask("a", "What is LangGraph?")
+        agent.ask("b", "Compare ERP and MES")
+        agent.ask("a", "hi")
+        assert agent.threads() == ["a", "b"]
+    with ResearchAgent(settings) as resumed:
+        assert resumed.threads() == ["a", "b"]
+        assert resumed.state("a")["turn"] == 2
+
+
+def test_cli_piped_conversation_handles_restart_and_thread_switch(settings, monkeypatch, capsys):
+    from research_agent.cli import main
+    for key, value in {"RA_RETRIEVAL": "bm25", "RA_EXTRA_DOCS": "", "RA_DB_PATH": settings.db_path,
+                       "RA_VERIFY": "auto", "RA_LLM": "heuristic"}.items():
+        monkeypatch.setenv(key, value)
+    assert main(["--offline", "--quiet", "--ask", "What is LangGraph?"]) == 0
+    assert "\033[" not in capsys.readouterr().out
+    commands = iter(["/evidence 1", "/thread other", "hi", "/threads", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(commands))
+    assert main(["--offline", "--quiet"]) == 0
+    out = capsys.readouterr().out
+    assert "resumed with 1 earlier turns" in out and "(cited)" in out
+    assert "other, default" in out
