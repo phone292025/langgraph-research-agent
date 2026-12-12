@@ -289,7 +289,7 @@ META_PATTERN = re.compile(
 )
 # Match the entire request. "What sources of inventory errors ..." needs research.
 SOURCE_LIST_PATTERN = re.compile(
-    r"\s*(?:please\s+)?(?:what|which|list|show(?: me)?)\s+(?:(?:are|were) )?"
+    r"\s*(?:(?:can|could|would|will) you\s+)?(?:please\s+)?(?:what|which|list|show(?: me)?)\s+(?:(?:are|were) )?"
     r"(?:(?:the|your|our) )?sources?"
     r"(?: (?:did you (?:use|cite)|(?:have you|you(?:'ve)?) (?:used|cited)))?"
     r"(?: so far| (?:in|for|from) (?:that|this|(?:your|the) (?:last|previous)) (?:answer|reply|response))?"
@@ -412,12 +412,17 @@ def _first_sentences(text: str, n: int = 2) -> str:
 
 
 def _relevant_sentences(text: str, q_terms: set[str], n: int = 2) -> str:
-    """The ``n`` sentences that share the most terms with the question, kept in original order."""
-    parts = [p for p in passage_sentences(text) if len(p) > 20]
+    """Cover distinct question terms, then restore the sentences' reading order."""
+    parts = passage_sentences(text)
     if len(parts) <= n:
         return " ".join(parts).strip()
-    scored = sorted(range(len(parts)), key=lambda i: (-len(set(tokenize(parts[i])) & q_terms), i))[:n]
-    return " ".join(parts[i] for i in sorted(scored)).strip()
+    matches = {i: q_terms.intersection(tokenize(p)) for i, p in enumerate(parts)}
+    selected, covered = [], set()
+    for _ in range(n):
+        best = max(matches, key=lambda i: (len(matches[i] - covered), len(matches[i])))
+        selected.append(best)
+        covered.update(matches.pop(best))
+    return " ".join(parts[i] for i in sorted(selected))
 
 
 def _cite_passage(passage: str, source_id: int) -> str:
@@ -448,6 +453,10 @@ class HeuristicReasoner:
     def _resolve_followup(self, question: str, topic: str) -> str:
         """Replace pronouns with the running topic so the query stands on its own."""
         if not topic or not PRONOUN_PATTERN.search(question):
+            return question
+        # "What is a WMS and how does it work?" introduces its own referent.
+        subject = SUBJECT_PATTERNS[0].search(question)
+        if subject and not PRONOUN_PATTERN.search(subject.group(1)):
             return question
 
         def sub(m: re.Match) -> str:
@@ -507,6 +516,9 @@ class HeuristicReasoner:
             steps.append(PlanStepModel(tool="web_search", query=resolved))
         else:
             # Stripping words can change the meaning of the query sent to the embedder.
+            if not ctx.hybrid_search and SUBJECT_PATTERNS[0].search(q) and re.search(r"\band\b", q, re.I):
+                # A second clause can crowd the definition out of a keyword search.
+                steps.append(PlanStepModel(tool="doc_search", query=topic))
             steps.append(PlanStepModel(tool="doc_search", query=resolved if ctx.hybrid_search else _keywords(resolved)))
             steps.append(PlanStepModel(tool="web_search", query=resolved))
             if DEFINITION_PATTERN.search(q) and not is_followup:
@@ -530,7 +542,7 @@ class HeuristicReasoner:
                 return SMALL_TALK_REPLY
             return self._answer_from_memory(ctx)
         if not ctx.evidence:
-            msg = f"I couldn't find sources that answer \"{ctx.question}\"."
+            msg = "I couldn't find sources that answer this question."
             if ctx.errors:
                 msg += " Problems during research:\n" + "\n".join(f"- {e}" for e in ctx.errors)
             return msg + "\nTry rephrasing the question or check your network connection."
@@ -557,6 +569,7 @@ class HeuristicReasoner:
         # word count can put a passing mention ahead of the actual answer.
         hybrid = ctx.semantic_source_id is not None and all(s["tool"] == "doc_search" for s in ctx.evidence)
         covered: set[str] = {"use", "used", "using"}
+        documents: set[str] = set()
         ranked = []
         for rank, s in enumerate(ctx.evidence):
             semantic = s["id"] == ctx.semantic_source_id
@@ -568,9 +581,14 @@ class HeuristicReasoner:
             if hybrid:
                 # Always keep the leader and the best semantic match. Extra
                 # sections should address another part of the question.
-                if rank and not semantic and matched <= covered:
+                document = s["url"].partition("#")[0]
+                # Preserve independent coverage even if a long document
+                # already mentioned the same terms on its first few pages.
+                independent = document not in documents and len(matched) >= 2
+                if rank and not semantic and not independent and matched <= covered:
                     continue
                 covered.update(matched)
+                documents.add(document)
             ranked.append((len(matched), rank, s["id"], passage))
         if not hybrid:
             ranked.sort(key=lambda r: (-r[0], r[1]))
@@ -580,7 +598,8 @@ class HeuristicReasoner:
                 ranked.insert(5, ranked.pop(i))
                 break
 
-        lines = [f"Here's what I found on \"{ctx.question}\":", ""]
+        question = FOOTNOTE.sub("", ctx.question)
+        lines = [f"Here's what I found on \"{question}\":", ""]
         seen_text = set()
         for _, _, sid, passage in ranked[:6]:
             if passage and passage not in seen_text:

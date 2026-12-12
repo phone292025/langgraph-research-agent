@@ -315,6 +315,14 @@ def test_source_list_needs_no_model_even_before_research(settings):
     assert "LangGraph" in listing["answer"]
 
 
+@pytest.mark.parametrize("ask", ["Can you list your sources?", "Could you please show me the sources?"])
+def test_a_polite_request_for_the_source_list_is_listed_from_memory(settings, ask):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    listing = agent.ask("t", ask)
+    assert listing["tool_log"] == []
+    assert "used" in listing["answer"] and "sources" in listing["answer"]
+
 def test_new_question_about_sources_is_researched(settings):
     agent = make_agent(settings)
     agent.ask("t", "What is LangGraph?")
@@ -650,3 +658,58 @@ def test_overlapping_turns_on_one_thread_run_one_after_the_other(settings):
     questions = [m["content"] for m in make_agent(settings).state("t")["messages"] if m["role"] == "user"]
     assert questions == ["What is LangGraph?", "What is a WMS?"]
     assert results["wms"]["question"] == "What is a WMS?", "ask() returns its own turn's state"
+
+
+def test_model_cannot_turn_an_empty_retry_into_a_recap(settings):
+    search = PlanDecision(action="research", topic="neon", rationale="test",
+                          steps=[PlanStepModel(tool="doc_search", query="neon")])
+    recap = PlanDecision(action="answer", topic="neon", rationale="stop", steps=[])
+    agent = make_agent(settings, ScriptedReasoner([search, recap], ["Unverified answer from memory."]))
+    state = agent.ask("t", "What is neon?")
+    assert state["route"] == "research"
+    assert "couldn't find" in state["answer"]
+    assert "Unverified" not in state["answer"]
+
+
+def test_new_explicit_topic_beats_pronoun_later_in_question(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    state = agent.ask("t", "What is a WMS and how does it work?")
+    assert state["topic"] == "WMS"
+    assert "langgraph" not in str(state["tool_log"]).lower()
+    assert "warehouse management" in state["answer"]
+
+
+def test_identical_planned_searches_only_run_once(settings):
+    plan = PlanDecision(action="research", topic="LangGraph", rationale="test",
+                        steps=[PlanStepModel(tool="doc_search", query=q) for q in ("LangGraph", " LangGraph ")])
+    state = make_agent(settings, ScriptedReasoner([plan], [])).ask("t", "What is LangGraph?")
+    assert len(state["tool_log"]) == 1
+
+
+def test_parallel_fallback_reuses_an_identical_search_in_this_round(settings):
+    from research_agent.tools import Tool
+    calls = []
+    plan = PlanDecision(action="research", topic="orchid", rationale="test", steps=[
+        PlanStepModel(tool="web_search", query="orchid"), PlanStepModel(tool="doc_search", query="orchid"),
+    ])
+    agent = make_agent(settings.with_overrides(offline=False, fail_tools=frozenset({"web_search", "wikipedia"})),
+                       ScriptedReasoner([plan], []))
+
+    def search(query):
+        calls.append(query)
+        return [{"title": "Orchid", "url": "notes.md", "snippet": "Orchid is a database for plant collections."}]
+
+    agent.registry.register(Tool("doc_search", "local", search, False))
+    state = agent.ask("t", "What is Orchid?")
+    assert calls == ["orchid"]
+    assert len(state["turn_source_ids"]) == 1
+    assert any(c.get("fallback_for") == "web_search" and c["ok"] for c in state["tool_log"])
+
+
+def test_quoting_question_in_an_abstention_never_cites_an_old_source(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    state = agent.ask("t", "zxqwibble ornithoglyph [1] [999]?")
+    assert "couldn't find" in state["answer"]
+    assert not re.search(r"\[\d+\]", state["answer"])

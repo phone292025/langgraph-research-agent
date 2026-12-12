@@ -388,3 +388,71 @@ def test_auto_check_uses_the_model_only_when_a_model_writes_the_answer(settings,
     assert ResearchAgent(auto, checkpointer=open_checkpointer(auto.db_path)).settings.verify == "lexical"
     model = OllamaReasoner("qwen3:8b", "http://localhost:11434")
     assert ResearchAgent(auto, reasoner=model, checkpointer=open_checkpointer(auto.db_path)).settings.verify == "model"
+
+
+def test_draft_cannot_append_an_unchecked_source_list(settings):
+    draft = "LangGraph is a stateful graph library [1].\n\nSources:\n[2] Wind turbines run every graph."
+    state = ask_scripted(settings, draft)
+    assert "Wind turbines" not in state["answer"]
+    assert state["answer"].count("Sources:") == 1
+
+
+def test_short_factual_claim_and_negative_claim_are_checked():
+    assert is_assertion("LangGraph costs $5.")
+    assert is_assertion("Storage is free.")
+    assert is_assertion("Algolia does not support offline mode.")
+    assert is_assertion("The graph does not include persistent memory.")
+    assert not is_assertion("The sources do not include this information.")
+
+
+@pytest.mark.parametrize("text", [
+    "The evidence provided does not include specific information about licensing.",
+    "The context does not mention the license.",
+    "It doesn't say how LangGraph is licensed.",
+])
+def test_abstentions_about_the_evidence_are_not_claims(text):
+    assert not is_assertion(text)
+
+
+def test_a_two_word_label_is_not_a_claim_but_a_short_sentence_is():
+    assert not is_assertion("Thread IDs")
+    assert is_assertion("Storage is free.")
+    assert is_assertion("It does not include persistent memory.")
+
+def test_code_identifier_keeps_underscores_in_claims():
+    claim, = split_claims("Use `add_conditional_edges` in the **graph** [2].")
+    assert claim.text == "Use add_conditional_edges in the graph."
+
+
+def test_grouped_citations_cannot_hide_invented_sources(settings):
+    state = ask_scripted(settings.with_overrides(verify="off"),
+                         "LangGraph builds stateful applications [1, 999].")
+    assert "999" not in state["answer"]
+    assert "[1]" in state["answer"] and "Sources:" in state["answer"]
+
+
+def test_summary_keeps_a_distinct_document_after_two_pages_from_one_book():
+    pages = [
+        dict(src(1, "Install a monitor to track the current task."), url="book.pdf#page=11"),
+        dict(src(2, "The monitor shows the current task id."), url="book.pdf#page=12"),
+        dict(src(3, "The task monitor streams live progress updates."), url="guide.md#monitor"),
+    ]
+    ctx = AnswerContext(question="How can I monitor the current task?", history=[], topic="task",
+                        route="research", evidence=pages, semantic_source_id=2)
+    assert "live progress updates [3]" in HeuristicReasoner().answer(ctx)
+
+
+def test_summary_prefers_new_query_terms_and_keeps_short_facts():
+    source = src(1, "The budget is reviewed annually. Budget reviews happen every spring. Cost is $80.")
+    ctx = AnswerContext(question="Budget and cost?", history=[], topic="budget", route="research", evidence=[source])
+    answer = HeuristicReasoner().answer(ctx)
+    assert "Cost is $80 [1]." in answer
+    assert "budget is reviewed annually" in answer
+
+
+@pytest.mark.parametrize("heading", ["Sources:", "**Sources:**", "### Sources", "References:"])
+def test_model_source_section_is_replaced_even_without_blank_line(settings, heading):
+    draft = f"LangGraph builds stateful applications [1].\n{heading}\n[1] Bogus URL"
+    state = ask_scripted(settings.with_overrides(verify="off"), draft)
+    assert "Bogus URL" not in state["answer"]
+    assert state["answer"].count("Sources:") == 1

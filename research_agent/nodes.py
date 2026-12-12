@@ -11,13 +11,14 @@ over the reasoner and the tool registry so the nodes stay easy to unit test.
 from __future__ import annotations
 
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .config import Settings
 from .evidence import distinct_passages, source_key, turn_evidence
-from .grounding import OllamaJudge, check_citations
+from .grounding import OllamaJudge, answer_body, check_citations, normalize_citations
 from .reasoners import (
     META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, SMALL_TALK_REPLY, SOURCE_LIST_PATTERN,
     AnswerContext, HeuristicReasoner, PlanContext,
@@ -138,7 +139,9 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         steps = []
         for step in decision.steps:
             if registry.usable(step.tool):
-                steps.append({"tool": step.tool, "query": step.query.strip()})
+                request = PlanStep(tool=step.tool, query=step.query.strip())
+                if request["query"] and request not in steps:
+                    steps.append(request)
             elif step.tool not in registry.tools:
                 errors.append(f"planner asked for unknown tool '{step.tool}', skipped")
             # A known tool that offline mode turns off is dropped without an error.
@@ -159,7 +162,9 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             if steps:
                 route = "research"
                 rationale += " (a new question needs evidence; used the offline planner's searches)"
-        if route == "research" and not steps and state.get("iteration", 0) == 0:
+        if ctx.iteration:
+            route = "research"
+        elif not steps and about_conversation:
             route = "answer"
         # On a retry round with nothing left to try (every tool failed or was skipped), the
         # route stays "research" with an empty plan. The responder then says the research
@@ -206,6 +211,26 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         turn = state.get("turn", 1)
         round_no = state.get("iteration", 0) + 1
         plan = state.get("plan", [])
+        lookups: dict[tuple[str, str], Future[ToolResult]] = {}
+        lock = threading.Lock()
+
+        def lookup(tool: str, query: str) -> ToolResult:
+            # Fallbacks can converge on another step already in flight. Share only
+            # this round's call, leaving the next round free to retry a failure.
+            key = tool, query
+            with lock:
+                existing = lookups.get(key)
+                if existing is None:
+                    pending = lookups[key] = Future()
+            if existing is not None:
+                return existing.result()
+            try:
+                result = registry.run(tool, query)
+            except BaseException as exc:
+                pending.set_exception(exc)
+                raise
+            pending.set_result(result)
+            return result
 
         def run_step(step: dict) -> tuple[ToolResult, list[ToolCall], list[str]]:
             """One plan step: the tool, then its fallbacks in order if it fails."""
@@ -214,7 +239,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
 
             def call(tool: str, fallback_for: str = "") -> ToolResult:
                 start = time.perf_counter()
-                result = registry.run(tool, step["query"])
+                result = lookup(tool, step["query"])
                 entry: ToolCall = {
                     "tool": tool,
                     "query": step["query"],
@@ -345,11 +370,10 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             comparison=comparison,
             semantic_source_id=state.get("semantic_source_id"),
         )
-        if route == "answer" and SOURCE_LIST_PATTERN.fullmatch(state["question"]):
+        if (route == "answer" and SOURCE_LIST_PATTERN.fullmatch(state["question"])) or (
+            route == "research" and not evidence
+        ):
             text = extractive.answer(ctx)
-            return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
-        if route == "research" and not evidence:
-            text = heuristic.answer(ctx)
             return {"answer": text, "errors": errors, "messages": [{"role": "assistant", "content": text}]}
         missing = state.get("gaps", []) if comparison else []
         # With only one side, quote the evidence directly so a model cannot fill in the other.
@@ -359,6 +383,12 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             text, note = _with_fallback(reasoner, heuristic, "answer", ctx)
         if note:
             errors.append(note)
+        elif not missing and type(reasoner) is not HeuristicReasoner:
+            # Only the application may append an unchecked footer to a model draft.
+            text = normalize_citations(answer_body(text)).strip()
+            if not text:
+                text = extractive.answer(ctx)
+                errors.append("empty answer after removing the model's footer")
 
         # Citations may point at any source this thread retrieved, including earlier turns',
         # because the model sees earlier answers in the history.
@@ -380,7 +410,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         removed = sum(1 for c in checks if c["action"] == "removed")
         deleted = sum(1 for c in checks if c["action"] == "deleted")
         if deleted and not text.strip():
-            text = f"I couldn't find sources that support an answer to \"{state['question']}\"."
+            text = "I couldn't find sources that support an answer to this question."
         if missing:
             text = f"I couldn't find evidence for {', '.join(missing)}, so the comparison is incomplete.\n\n" + text
         # Also sanitize text inserted after checking, such as a question quoted in an abstention.

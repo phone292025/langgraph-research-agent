@@ -33,7 +33,11 @@ _CITE_AFTER_STOP = re.compile(r"([.!?]+)((?:[ \t]*\[\d+\])+)")
 _CITATION_ONLY_LINE = re.compile(r"""(?<=[.!?"'”’)])\r?\n[ \t]*((?:\[\d+\][ \t]*)+)(?=\r?$)""", re.M)
 # Where the text the responder or the heuristic appends starts: the source list, the notes
 # about failed tools and changed citations, and the heuristic's offline-mode line.
-_TRAILER = re.compile(r"\n\n(?:Sources:|Note: (?:some |\d+ sentences? cited|I left out)|\(Offline heuristic mode)", re.S)
+_TRAILER = re.compile(
+    r"(?:\A|(?:\r?\n)+)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?(?:Sources|References)(?:\*\*)?:?(?:\*\*)?[ \t]*\r?$"
+    r"|\r?\n\r?\n(?:Sources:|Note: (?:some |\d+ sentences? cited|I left out)|\(Offline heuristic mode)",
+    re.I | re.M,
+)
 
 
 @dataclass
@@ -58,7 +62,7 @@ def split_sentences(answer: str) -> list[Claim]:
             ids = [int(n) for n in CITATION.findall(sentence)]
             text = CITATION.sub("", sentence)
             text = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", text)  # bullet or list marker
-            text = re.sub(r"[*_`]+", "", text)  # markdown emphasis
+            text = re.sub(r"[*`]+|(?<!\w)_+|_+(?!\w)", "", text)  # preserve code identifiers
             text = re.sub(r"\s+([.,;:!?])", r"\1", text).strip()
             if text:
                 claims.append(Claim(text=text, cited=list(dict.fromkeys(ids)), raw=sentence))
@@ -72,8 +76,12 @@ def split_claims(answer: str) -> list[Claim]:
 
 # "I couldn't find...", "The sources don't say...": telling the user what is missing is not a claim.
 ABSTENTION = re.compile(
-    r"\b(?:couldn't|could not|can't|cannot|don't|do not|doesn't|does not|didn't|did not)\s+"
+    r"\b(?:I|we|(?:the |these |available |provided |retrieved )*"
+    r"(?:sources?|evidence|documents?|passages?|notes?|context|search results)(?: provided| retrieved| above)?)\s+"
+    r"(?:couldn't|could not|can't|cannot|don't|do not|doesn't|does not|didn't|did not)\s+"
     r"(?:find|know|say|cover|mention|contain|include|address|answer|explain|specify|describe)\b"
+    # "It" can be the subject of a real claim ("It does not include memory"), so only verbs about saying count.
+    r"|\b(?:it|this|that)\s+(?:doesn't|does not)\s+(?:say|mention|specify)\b"
     r"|\bno (?:information|sources?|evidence|details?|mention)\b|\bnot (?:covered|mentioned|stated|specified)\b",
     re.I,
 )
@@ -85,13 +93,14 @@ _RETRY_HINT = re.compile(r"^(?:try|please try) (?:rephrasing|asking|again)\b", r
 def is_assertion(text: str) -> bool:
     """True for a sentence that states something about the world and so needs a source.
 
-    Abstentions, retry hints, questions, lead-ins ending in a colon and fragments of under
-    three content words are not assertions.
+    Exclude abstentions, retry hints, questions, lead-ins and single-word labels.
     """
     text = text.strip()
     if not text or text[-1] in ":?" or ABSTENTION.search(text) or _RETRY_HINT.match(text):
         return False
-    return len(set(tokenize(text))) >= 3
+    words = len(set(tokenize(text)))
+    # Two content words make a claim only as a full sentence: "Storage is free." but not a label like "Thread IDs".
+    return words >= 3 or (words == 2 and text[-1] in ".!") or bool(_NUMBER.search(text))
 
 
 def source_text(source: Source) -> str:
@@ -162,6 +171,11 @@ def lexically_supported(claim: str, sources: list[Source], threshold: float = SU
 
 def normalize_citations(text: str) -> str:
     """Move citations that follow a full stop to before it: "x. [2]" becomes "x [2]."."""
+    # Expand grouped references before validating each number, including when
+    # lexical and model verification are both disabled.
+    text = re.sub(r"\[(\d+(?:[ \t]*,[ \t]*\d+)+)\]",
+                  lambda m: "".join(f"[{n.strip()}]" for n in m[1].split(",")), text)
+    text = re.sub(r"\[\d{11,}\]", "", text)
     # Some drafts wrap trailing citations onto their own line. A line that also
     # contains prose can start a new claim, so keep its citations on that line.
     text = _CITATION_ONLY_LINE.sub(lambda m: " " + m[1].rstrip(), text)
