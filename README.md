@@ -129,7 +129,7 @@ ollama pull nomic-embed-text   # optional, about 274 MB: doc_search also matches
 python main.py          # prints "reasoner: local Ollama (qwen3:8b)"
 ```
 
-With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embedding similarity, and merges the two rankings with reciprocal rank fusion. The first search embeds every chunk and caches the vectors in `data/embeddings/`; for the 535-page book that took about 4 minutes once. Without the model, `doc_search` uses BM25 alone.
+With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embedding similarity, and merges the two rankings with reciprocal rank fusion. The first search embeds every chunk and caches the vectors in `data/embeddings/`. Later searches rebuild damaged entries, and a cache write failure leaves the live results available. The initial embedding pass took about four minutes for a 535-page book. Without the model, `doc_search` uses BM25 alone.
 
 `qwen3:8b` is about 5 GB and fits a GPU with 8 GB of memory. On a laptop RTX 5070, with the model loaded, a research turn averaged 4.5 seconds without the citation check and 8.4 seconds with it, over the 44 quality-eval questions. The first call of a session loads the model, which took 79 seconds. On a smaller machine, try `RA_OLLAMA_MODEL=qwen3:4b` or `llama3.2:3b`.
 
@@ -151,7 +151,7 @@ With `nomic-embed-text` pulled, `doc_search` ranks chunks by BM25 and by embeddi
 
 ### Adding your own documents
 
-`doc_search` always reads the Markdown, text and PDF files in `knowledge_base/`. Point `RA_EXTRA_DOCS` at more files to search them too. The agent splits PDFs into passages of about 180 words and labels each with its page number and chapter, taken from the PDF's bookmarks, so a citation reads like `Book title, p. 212 (Chapter 6)`. It reads files in place. Don't copy books or other copyrighted PDFs into the repo; `.gitignore` excludes `*.pdf`.
+`doc_search` always reads the Markdown, text and PDF files in `knowledge_base/`. Point `RA_EXTRA_DOCS` at more files to search them too. Repeated paths are indexed once. Repeated Markdown headings get distinct anchors, and files with the same short name use extra directory names to distinguish their citations. The agent splits PDFs into passages of about 180 words and labels each with its page number and chapter, taken from the PDF's bookmarks, so a citation reads like `Book title, p. 212 (Chapter 6)`. It reads files in place. Don't copy books or other copyrighted PDFs into the repo; `.gitignore` excludes `*.pdf`.
 
 ## Usage
 
@@ -210,7 +210,7 @@ With model verification enabled, the agent selects one or two passages that matc
 ## Tests and eval
 
 ```powershell
-python -m pytest -q                              # 151 tests
+python -m pytest -q                              # 188 tests
 python -m eval.benchmark                         # index build, first pass and warm search
 python -m eval.run_eval                          # behaviour eval: retrieval and conversation
 python -m eval.run_eval --end-to-end             # check the sources cited in final answers
@@ -220,6 +220,8 @@ python -m eval.quality --judge-only              # check the judge against 20 ha
 ```
 
 The tests cover routing, persistence across a restart, two windows on one thread, tool fallbacks and outages, offline mode, the round limit, off-topic sources, bad settings, the citation check, both evals and the Ollama client. They need no network access. The Ollama tests use a fake HTTP server, so they pass without Ollama installed.
+
+The evals use temporary conversation databases and reuse the document embedding cache. A requested Ollama run fails if the agent starts with the offline fallback. `--judge-only` exits with a failure if any hand label disagrees. To continue an interrupted quality run, use `python -m eval.quality --resume <file.partial.jsonl>`. The runner checks the case order, judge and recorded settings before resuming and refuses to overwrite a completed report.
 
 The `--end-to-end` option asks each retrieval question in a separate conversation. It checks whether the answer body cites the expected section. For unrelated questions it checks for an explicit abstention after a successful search. With the bundled notes, the heuristic reasoner and `nomic-embed-text`, answers cited the expected section for 15/15 keyword queries and 12/12 paraphrases, and abstained on 3/3 unrelated questions. This measures citation coverage. The separate quality eval checks whether sources support the claims.
 
@@ -234,9 +236,9 @@ The behaviour eval in `eval/cases.json` scores retrieval and conversation separa
 
 The heuristic and `qwen3:8b` both score 8/8 on conversation. Three more retrieval cases need the book PDF, which isn't in the repo, and run only when `RA_EXTRA_DOCS` indexes it.
 
-With the notes and the 535-page PDF indexed (1,193 passages), warm hybrid search took **0.85 ms per query**, down from 15.22 ms at `10204f8`. The comparison alternated seven passes over the same 33 queries on Python 3.13 with identical document and query vectors in memory. These medians exclude indexing, embedding requests and answer generation.
+With the notes and the 535-page PDF indexed (1,193 passages), warm hybrid search took **1.28 ms per query**, compared with 1.31 ms at `e39f17a` in the same run. The comparison alternated seven passes over the same 33 queries on Python 3.13 with identical document and query vectors in memory. These medians exclude indexing, embedding requests and answer generation. The earlier switch to vectorized scoring reduced warm search from 15.22 ms to 0.85 ms in a separate run.
 
-On that larger collection, retrieval passed 31/33 checks, up from 29/33. When one file fills the results and the last passage matches only by keyword, a different file in the top three semantic matches can take that last spot. This recovered the streaming and memory sections. The other 81 result URLs kept their positions. Five excerpts changed because selection now scores only text that fits in the snippet. One paraphrase still missed the expected section about embeddings, and a question about Australia's capital returned two unrelated PDF pages.
+On that larger collection, retrieval passed 33/33 checks, up from 31/33. The offline answers passed 33/33 citation and abstention checks, up from 29/33. When one file occupies all 20 semantic candidates, another file can still earn a slot if its vector passes the threshold and it matches at least two query terms. This recovered the section about embedding retrieval. When no vector qualifies for a short query of up to three known terms, hybrid search requires the terms to appear together in one chunk. This stopped unrelated pages about other capitals and travel to Australia from answering the capital question. The stricter rule may miss valid partial matches. These cases informed the changes, so the scores measure regression coverage on this collection.
 
 BM25 stores each term's scoring weights at indexing time. Hybrid search uses NumPy to score normalized document vectors together and keeps the last 128 query embeddings in memory per index. Repeating a question reuses the embedding and runs ranking again. The benchmark reports the first pass separately because contacting Ollama can dominate the time for new questions.
 
@@ -244,14 +246,14 @@ The quality eval in `eval/quality_cases.json` asks 44 questions, 4 of them about
 
 | Reasoner and citation check | Cited sentences supported | Uncited sentences supported | Faithful answers | Mean time per question |
 | --- | --- | --- | --- | --- |
-| Offline heuristic, `lexical` | 160/160 | none | 40/40 | under 0.1 s |
+| Offline heuristic, `lexical` | 164/164 | none | 40/40 | under 0.1 s |
 | `qwen3:8b`, `off` | 92/95 | 46/48 | 35/40 | 4.5 s |
 | `qwen3:8b`, `lexical` | 91/95 | 40/45 | 32/40 | 4.5 s |
 | `qwen3:8b`, `model` (the `auto` default) | 126/126 | 9/9 | 40/40 | 8.4 s |
 
-For direct hybrid searches over local documents, the offline summary leads with the top retrieved passage. It keeps the strongest semantic match and adds other sections when they cover new question terms. On the 39 questions with labeled sources, the first citation matched an expected section 39 times, up from 37. Across all 44 questions, the summaries went from 264 to 160 scored claims. The local judge found support for all 160 and rated all 44 responses relevant, including four abstentions. These checks do not measure whether the shorter summaries retained every useful detail.
+For direct hybrid searches over local documents, the offline summary leads with the top retrieved passage. It keeps the strongest semantic match and favors additional passages that cover new terms or provide another document matching multiple terms. On the 39 questions with labeled sources, the first citation matched an expected section 39 times. Across all 44 questions, the summaries contained 164 scored claims. The local judge found support for all 164 and rated all 44 responses relevant, including four abstentions. These checks do not measure whether the shorter summaries retained every useful detail.
 
-The same 8B model writes the model-generated answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check adds citations where one or two passages support the claim. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
+The model-generated rows are from the earlier quality run. The latest live `qwen3:8b` run checked final citations and abstentions on the bundled notes and passed all 30 cases plus 8 conversation turns. The same 8B model writes the model-generated answers, runs the `model` check and judges the result, so the last row partly measures the model agreeing with itself. That row has fewer uncited sentences because the check adds citations where one or two passages support the claim. The judge agrees with all 20 hand labels in `eval/judge_cases.json`, but those are few and I wrote them.
 
 ## Known limitations
 
@@ -259,7 +261,7 @@ The same 8B model writes the model-generated answers, runs the `model` check and
 - The faithfulness numbers come from an 8B judge that also wrote the answers. A larger judge, checked against more human labels, would make them worth more.
 - Without `nomic-embed-text`, `doc_search` uses BM25 alone and finds half the paraphrased questions.
 - A passing mention can satisfy the word check. An embedding match can also be related to the question without answering it.
-- Web evidence comes from search snippets. The agent skips relative redirects and malformed URLs. It does not fetch full pages or check whether each link still opens.
+- Web evidence comes from search snippets. The agent skips relative redirects and malformed URLs. When a provider returns hits without usable links and snippets, it tries another provider pool once. It does not fetch full pages or check whether each link still opens.
 - The SQLite checkpointer suits one user. Concurrent users would need Postgres.
 
 ## Project layout
