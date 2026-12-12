@@ -316,3 +316,102 @@ def test_incompatible_embeddings_fall_back_instead_of_scoring_partial_vectors(tm
     assert [hit["title"] for hit in hits] == ["Notes: Recursion limit"]
     assert index.mode == "bm25"
     assert index.embed_error
+
+
+def test_repeated_heading_identifies_each_section_and_overlapping_paths_index_once(tmp_path):
+    path = tmp_path / "notes.md"
+    path.write_text("# Logs\n## Report\nAmber maple trees.\n## Report\nAmber oak trees.\n")
+    index = LocalDocIndex(str(tmp_path), extra_paths=(str(path),))
+    hits = index.search("amber", 3)
+    assert len(hits) == 2
+    assert [h["url"].split("#")[-1] for h in hits] == ["report", "report-1"]
+    assert index.sources_summary == "2 chunks from 1 files"
+
+
+def test_two_files_with_same_short_path_keep_distinct_citations(tmp_path):
+    files = []
+    for name in ("north", "south"):
+        path = tmp_path / name / "reports" / "status.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"## Sales\nOrchid sales in {name}.")
+        files.append(str(path))
+    hits = LocalDocIndex(str(tmp_path), extra_paths=tuple(files)).search("orchid", 3)
+    assert len({h["url"] for h in hits}) == 2
+
+
+def test_damaged_embedding_cache_is_repaired(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(SESSION, "post", lambda url, json, timeout: EmbeddingReply(len(json["input"])))
+    def embed():
+        return OllamaEmbedder("model", "http://x", str(tmp_path)).embed_documents(["a", "b"])
+
+    expected = embed()
+    path = tmp_path / "model.json"
+    cache = json.loads(path.read_text())
+    cache[next(iter(cache))] = "broken!!"
+    path.write_text(json.dumps(cache))
+    assert embed() == expected
+    assert "broken!!" not in path.read_text()
+    path.write_text("[]")
+    assert embed() == expected
+
+
+def test_cache_io_failure_does_not_discard_embeddings(tmp_path, monkeypatch):
+    monkeypatch.setattr(SESSION, "post", lambda url, json, timeout: EmbeddingReply(len(json["input"])))
+    path = tmp_path / "file"
+    path.write_text("not a directory")
+    embedder = OllamaEmbedder("model", "http://x", str(path))
+    assert embedder.embed_documents(["test"]) == [array("f", [1, 0])]
+    assert path.read_text() == "not a directory"
+
+
+def test_weak_hybrid_hits_do_not_assemble_a_short_query_from_unrelated_passages(tmp_path):
+    (tmp_path / "notes.md").write_text(
+        "## Travel\nBook a trip to Norway.\n## Census\nThe population of Brazil is growing."
+    )
+    class Orthogonal(FakeEmbedder):
+        def embed_query(self, text):
+            return array("f", [1, 0, 0, 0])
+
+    index = LocalDocIndex(str(tmp_path), embedder=Orthogonal(), min_similarity=0.95)
+    assert not index.search("population of Norway", 3)
+    assert index.search("population of Brazil", 3)[0]["url"].endswith("#census")
+
+
+def test_large_file_cannot_hide_a_corroborated_match_beyond_the_fusion_pool(tmp_path):
+    # All the top vectors are from one book. Keep the leader and the best
+    # independent section that matches multiple terms and passes the threshold.
+    text = "".join(f"## Part {i}\nOrchid flower prices in district {i}.\n" for i in range(25))
+    (tmp_path / "book.md").write_text(text)
+    (tmp_path / "guide.md").write_text(
+        "## Introduction\nOrchid information.\n## Costs\nOrchid prices rose again.\n"
+    )
+
+    class BookHeavy(FakeEmbedder):
+        def embed_documents(self, texts):
+            return [_normalize([1, 0])] * 25 + [_normalize([1, 0.5]), _normalize([1, 1])]
+
+        def embed_query(self, text):
+            return array("f", [1, 0])
+
+    index = LocalDocIndex(str(tmp_path), embedder=BookHeavy(), min_similarity=0.6)
+    hits = index.search("orchid flower prices in each district", 3)
+    assert hits[0]["best_semantic_match"]
+    assert any(h["title"] == "Guide: Costs" for h in hits)
+    assert not any(h["title"] == "Guide: Introduction" for h in hits)
+
+
+def test_nonfinite_cached_vector_is_rebuilt(tmp_path, monkeypatch):
+    import base64
+    import json
+
+    monkeypatch.setattr(SESSION, "post", lambda url, json, timeout: EmbeddingReply(len(json["input"])))
+    original = OllamaEmbedder("model", "http://x", str(tmp_path))
+    original.embed_documents(["orchid"])
+    path = tmp_path / "model.json"
+    key, = json.loads(path.read_text())
+    bad = base64.b64encode(array("f", [float("nan"), 1.0]).tobytes()).decode()
+    path.write_text(json.dumps({key: bad}))
+    vectors = OllamaEmbedder("model", "http://x", str(tmp_path)).embed_documents(["orchid"])
+    assert vectors == [array("f", [1.0, 0.0])]

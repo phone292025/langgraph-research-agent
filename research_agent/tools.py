@@ -109,27 +109,28 @@ def make_web_search(max_results: int) -> Callable[[str], list[dict]]:
     def web_search(query: str) -> list[dict]:
         from ddgs import DDGS  # imported lazily so offline runs don't need it
 
-        try:
-            hits = DDGS(timeout=HTTP_TIMEOUT).text(query, max_results=max_results) or []
-        except Exception as exc:  # ddgs raises its own exception types for timeouts and blocks
-            # "No results found" is an empty answer, not an outage.
-            if "no results" in str(exc).lower():
-                return []
-            raise ToolError(f"web search failed: {type(exc).__name__}: {exc}") from exc
         # Search snippets often start with a date like "Apr 14, 2026 · ". Drop it.
         date_prefix = re.compile(r"^\s*[A-Z][a-z]{2} \d{1,2}, \d{4}\s*[·\-]\s*")
-        results = [
-            {
-                "title": _clean(h.get("title", ""), limit=120),
-                "url": h.get("href", ""),
-                "snippet": _clean(date_prefix.sub("", h.get("body") or "")),
-            }
-            for h in hits
-            if web_url_parts(h.get("href", ""))
-        ]
-        if hits and not results:
-            raise ToolError("web search returned no usable absolute links")
-        return results
+        # Some providers return only opaque /go/v1/ redirects. Retry with a
+        # different pool rather than guessing the origin of a relative URL.
+        for backend in ("auto", "google,yahoo,yandex"):
+            try:
+                hits = DDGS(timeout=HTTP_TIMEOUT).text(query, max_results=max_results, backend=backend)
+            except Exception as exc:
+                if "no results" not in str(exc).lower():
+                    raise ToolError(f"web search failed: {type(exc).__name__}: {exc}") from exc
+                hits = []
+            if not hits and backend == "auto":
+                return []
+            results = []
+            for hit in hits or []:
+                url = hit.get("href", "")
+                snippet = _clean(date_prefix.sub("", hit.get("body") or ""))
+                if snippet and web_url_parts(url):
+                    results.append({"title": _clean(hit.get("title", ""), limit=120), "url": url, "snippet": snippet})
+            if results:
+                return results
+        raise ToolError("web search returned no usable absolute links with snippets")
 
     return web_search
 
@@ -164,6 +165,8 @@ def make_wikipedia(max_results: int) -> Callable[[str], list[dict]]:
         except (requests.RequestException, ValueError) as exc:
             raise ToolError(f"wikipedia request failed: {exc}") from exc
 
+        if "error" in data:
+            raise ToolError(f"wikipedia API error: {data['error'].get('code', 'unknown')}")
         pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
         return [
             {"title": p.get("title", ""), "url": p.get("fullurl", ""), "snippet": _clean(p.get("extract", ""))}
@@ -271,6 +274,8 @@ class LocalDocIndex:
     ):
         self.chunks: list[_Chunk] = []
         self._postings: dict[str, dict[int, float]] = {}
+        self._loaded: set[Path] = set()
+        self._file_urls: set[str] = set()
         self.load_errors: list[str] = []
         self.embedder = embedder
         self.min_similarity = min_similarity
@@ -321,6 +326,10 @@ class LocalDocIndex:
 
     def _load_file(self, path: Path) -> None:
         try:
+            resolved = path.resolve()
+            if resolved in self._loaded:
+                return
+            self._loaded.add(resolved)
             if path.suffix.lower() == ".pdf":
                 self._load_pdf(path)
             else:
@@ -328,8 +337,23 @@ class LocalDocIndex:
         except Exception as exc:  # a broken file should not stop the agent from starting
             self.load_errors.append(f"could not read {path.name}: {type(exc).__name__}: {exc}")
 
+    def _file_url(self, path: Path, short: str) -> str:
+        # Keep familiar short citations without merging same-named documents.
+        parts = path.resolve().parent.parts
+        url = short
+        depth = 1
+        while url in self._file_urls and depth <= len(parts):
+            url = "/".join((*parts[-depth:], path.name))
+            depth += 1
+        if url in self._file_urls:
+            raise ValueError(f"duplicate document URL for {path.name}")
+        self._file_urls.add(url)
+        return url
+
     def _load_markdown(self, path: Path) -> None:
         text = path.read_text(encoding="utf-8")
+        url = self._file_url(path, f"{path.parent.name}/{path.name}")
+        anchors: set[str] = set()
         doc_title = path.stem.replace("_", " ").title()
         title_match = re.search(r"^# (.+)$", text, flags=re.M)
         if title_match:
@@ -343,8 +367,13 @@ class LocalDocIndex:
             heading = heading_match.group(1).strip() if heading_match else "Overview"
             body = re.sub(r"^#+ .*$", "", section, flags=re.M).strip()
             if body:
-                anchor = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")
-                self._add(f"{doc_title}: {heading}", f"{path.parent.name}/{path.name}#{anchor}", body)
+                base = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-") or "section"
+                anchor, suffix = base, 1
+                while anchor in anchors:
+                    anchor = f"{base}-{suffix}"
+                    suffix += 1
+                anchors.add(anchor)
+                self._add(f"{doc_title}: {heading}", f"{url}#{anchor}", body)
 
     def _load_pdf(self, path: Path) -> None:
         import logging
@@ -354,6 +383,7 @@ class LocalDocIndex:
         logging.getLogger("pypdf").setLevel(logging.ERROR)  # font warnings are noise here
         reader = PdfReader(str(path))
         title = _pdf_title(path)
+        file_url = self._file_url(path, f"{title}.pdf")
 
         # Map each page to the outline entry that starts on or before it.
         starts: list[tuple[int, str]] = []
@@ -385,7 +415,7 @@ class LocalDocIndex:
             if len(text.strip()) < 80:  # skip blank and figure-only pages
                 continue
             label = f"{title}, p. {page_no + 1}" + (f" ({section})" if section else "")
-            url = f"{title}.pdf#page={page_no + 1}"
+            url = f"{file_url}#page={page_no + 1}"
             # Split each page into passages about as long as a knowledge-base section,
             # so BM25's length normalization treats both kinds of document fairly.
             for passage in self.split_page(text, self.PDF_PASSAGE_WORDS):
@@ -409,10 +439,10 @@ class LocalDocIndex:
     def mode(self) -> str:
         return "hybrid" if self.embedder is not None else "bm25"
 
-    def _bm25(self, q_terms: set[str]) -> list[int]:
+    def _bm25(self, q_terms: set[str], *, require_all: bool = False) -> list[int]:
         """Chunk indexes ranked by BM25, best first."""
         # A chunk must match at least half of the query terms to count as relevant.
-        min_matches = max(1, math.ceil(len(q_terms) / 2))
+        min_matches = len(q_terms) if require_all else max(1, math.ceil(len(q_terms) / 2))
         scores: dict[int, float] = defaultdict(float)
         matches: dict[int, int] = defaultdict(int)
         for term in q_terms:
@@ -456,20 +486,58 @@ class LocalDocIndex:
             return []
         eligible = np.flatnonzero(sims >= self.min_similarity)
         order = np.argsort(-sims[eligible], kind="stable")
-        return eligible[order[: self.SEMANTIC_CANDIDATES]].tolist()
+        return eligible[order].tolist()
+
+    def _diversify(self, selected: list[int], semantic: list[int], terms: set[str]) -> None:
+        """Offer another file when a single book fills the result list."""
+        if len(selected) < 2 or not semantic:
+            return
+        file = self.chunks[selected[0]].url.partition("#")[0]
+
+        def same_file(i: int) -> bool:
+            return self.chunks[i].url.partition("#")[0] == file
+
+        if not all(map(same_file, selected)):
+            return
+        pool = semantic[:self.SEMANTIC_CANDIDATES]
+        if selected[-1] not in pool:
+            for i in pool[:len(selected)]:
+                if not same_file(i):
+                    selected[-1] = i
+                    return
+
+        # A long book can also occupy the entire fusion pool. Only reach
+        # beyond it for a qualifying vector backed by two query terms.
+        if len(semantic) <= len(pool) or len(terms) < 2 or not all(map(same_file, pool)):
+            return
+        for i in semantic[len(pool):]:
+            if same_file(i) or sum(i in self._postings.get(t, {}) for t in terms) < 2:
+                continue
+            # Keep both the fused leader and the strongest semantic match.
+            if selected[-1] != semantic[0]:
+                selected[-1] = i
+            elif len(selected) > 2:
+                selected[-2:] = [semantic[0], i]
+            return
 
     def search(self, query: str, k: int) -> list[dict]:
         q_terms = set(tokenize(query))
         if not q_terms or not self.chunks:
             return []
-        ranked = self._bm25(q_terms)
         semantic = self._semantic(query)
+        # When the embedding search finds nothing related, don't combine a
+        # short query's known terms across unrelated pages ("population of Norway").
+        require_all = (
+            self.embedder is not None and not semantic and len(q_terms) <= 3
+            and q_terms <= self._postings.keys()
+        )
+        ranked = self._bm25(q_terms, require_all=require_all)
         if semantic:
             # Reciprocal rank fusion: each list adds 1 / (60 + rank) for a chunk it ranks.
             # It needs no score scaling, because BM25 scores and cosines aren't comparable.
             fused: dict[int, float] = {}
-            for ranking in (ranked[: self.SEMANTIC_CANDIDATES], semantic):
-                for rank, i in enumerate(ranking):
+            for ranking in (ranked, semantic):
+                for rank, i in enumerate(ranking[:self.SEMANTIC_CANDIDATES]):
                     fused[i] = fused.get(i, 0.0) + 1.0 / (self.RRF_K + rank + 1)
             ranked = sorted(fused, key=lambda i: fused[i], reverse=True)
         selected, seen_urls = [], set()
@@ -482,15 +550,8 @@ class LocalDocIndex:
             if len(selected) == k:
                 break
 
-        # A long document can fill every slot with different pages. Reserve the
-        # last slot for another file only if it ranks in the semantic top k.
-        if semantic and len(selected) == k and k > 1 and selected[-1] not in semantic:
-            files = {url.partition("#")[0] for url in seen_urls}
-            if len(files) == 1:
-                for i in semantic[:k]:
-                    if self.chunks[i].url.partition("#")[0] not in files:
-                        selected[-1] = i
-                        break
+        if len(selected) == k:
+            self._diversify(selected, semantic, q_terms)
 
         results = []
         for i in selected:
@@ -525,7 +586,7 @@ def make_embedder(settings: Settings) -> tuple[OllamaEmbedder | None, str]:
     ok, reason = embedder_available(settings.embed_model, settings.ollama_url)
     if not ok:
         return None, f"BM25 ({reason})"
-    cache = str(Path(settings.db_path).parent / "embeddings")
+    cache = settings.cache_dir
     return OllamaEmbedder(settings.embed_model, settings.ollama_url, cache), f"hybrid: BM25 + {settings.embed_model}"
 
 

@@ -47,6 +47,13 @@ class Settings:
     # They are read in place and never copied into the project.
     extra_docs: tuple[str, ...] = ()
 
+    # Evaluations isolate conversation state but reuse document vectors.
+    embedding_cache_dir: str | None = None
+
+    @property
+    def cache_dir(self) -> str:
+        return self.embedding_cache_dir or str(Path(self.db_path).parent / "embeddings")
+
     def __post_init__(self) -> None:
         """Reject settings that would fail later in a confusing way, such as max_results=0."""
         choices = {

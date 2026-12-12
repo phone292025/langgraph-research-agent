@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import math
+import tempfile
 from array import array
 from pathlib import Path
 
@@ -35,7 +36,11 @@ class EmbeddingError(Exception):
 
 
 def _normalize(vec: list[float]) -> array:
-    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    if not isinstance(vec, list) or not all(isinstance(x, (int, float)) for x in vec):
+        raise EmbeddingError("expected a numeric embedding vector")
+    norm = math.sqrt(sum(x * x for x in vec))
+    if not norm or not math.isfinite(norm):
+        raise EmbeddingError("empty, zero or non-finite embedding")
     return array("f", (x / norm for x in vec))
 
 
@@ -59,12 +64,35 @@ class OllamaEmbedder:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.cache_path = Path(cache_dir) / f"{model.replace(':', '_').replace('/', '_')}.json" if cache_dir else None
-        self._cache: dict[str, str] = {}
-        if self.cache_path and self.cache_path.exists():
+        self._cache = self._read_cache()
+
+    def _read_cache(self) -> dict[str, str]:
+        if self.cache_path:
             try:
-                self._cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
             except (OSError, ValueError):
-                self._cache = {}  # a damaged cache is rebuilt, not fatal
+                pass
+        return {}
+
+    def _save_cache(self) -> None:
+        if not self.cache_path:
+            return
+        temp = None
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.cache_path.parent, delete=False) as f:
+                temp = Path(f.name)
+                json.dump(self._read_cache() | self._cache, f)
+            temp.replace(self.cache_path)
+        except OSError:
+            # Caching is optional. A read-only directory must not break a live search.
+            if temp:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _post(self, texts: list[str]) -> list[list[float]]:
         try:
@@ -72,7 +100,10 @@ class OllamaEmbedder:
                 f"{self.base_url}/api/embed", json={"model": self.model, "input": texts}, timeout=self.timeout
             )
             resp.raise_for_status()
-            vectors = resp.json().get("embeddings", [])
+            payload = resp.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("embeddings"), list):
+                raise EmbeddingError("missing or malformed embeddings")
+            vectors = payload["embeddings"]
         except (requests.RequestException, ValueError) as exc:
             raise EmbeddingError(f"Ollama embed request failed: {exc}") from exc
         if len(vectors) != len(texts):
@@ -84,18 +115,25 @@ class OllamaEmbedder:
 
     def embed_documents(self, texts: list[str]) -> list[array]:
         keys = [hashlib.sha256(f"{self.model}\n{t}".encode()).hexdigest()[:24] for t in texts]
-        missing = [i for i, k in enumerate(keys) if k not in self._cache]
+        decoded: dict[str, array] = {}
+        unique = dict(zip(keys, texts))
+        for key in unique.keys() & self._cache.keys():
+            try:
+                vec = array("f")
+                vec.frombytes(base64.b64decode(self._cache[key], validate=True))
+                # Base64 can decode successfully even after a vector was
+                # truncated or corrupted. Cached vectors must have unit norm.
+                if math.isclose(math.hypot(*vec), 1.0, rel_tol=1e-5):
+                    decoded[key] = vec
+            except (TypeError, ValueError):
+                continue  # Re-embed damaged entries only.
+        missing = [key for key in unique if key not in decoded]
         for start in range(0, len(missing), BATCH):
             batch = missing[start : start + BATCH]
-            vectors = self._post([DOC_PREFIX + texts[i] for i in batch])
-            for i, vec in zip(batch, vectors):
-                self._cache[keys[i]] = base64.b64encode(_normalize(vec).tobytes()).decode()
-        if missing and self.cache_path:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps(self._cache), encoding="utf-8")
-        out = []
-        for k in keys:
-            vec = array("f")
-            vec.frombytes(base64.b64decode(self._cache[k]))
-            out.append(vec)
-        return out
+            vectors = self._post([DOC_PREFIX + unique[key] for key in batch])
+            for key, vec in zip(batch, vectors):
+                decoded[key] = _normalize(vec)
+                self._cache[key] = base64.b64encode(decoded[key].tobytes()).decode()
+        if missing:
+            self._save_cache()
+        return [decoded[key] for key in keys]

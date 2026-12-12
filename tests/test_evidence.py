@@ -94,7 +94,7 @@ def test_web_search_rejects_relative_redirects_and_retains_working_links(monkeyp
             for url in ("/go/v1/opaque", "javascript:void(0)", "https://site:invalid", None)]
 
     class Search:
-        def text(self, query, max_results):
+        def text(self, query, max_results, backend="auto"):
             return hits
 
     monkeypatch.setattr(ddgs, "DDGS", lambda timeout: Search())
@@ -159,3 +159,18 @@ def test_evidence_command_handles_missing_numbers_and_prior_citations(capsys):
     assert "Usage" in capsys.readouterr().out
     show_evidence(state, "99")
     assert "neither retrieved nor cited" in capsys.readouterr().out
+
+
+def test_web_search_recovers_from_provider_redirects_without_following_them(monkeypatch):
+    import ddgs
+
+    class Provider:
+        def text(self, query, max_results, backend="auto"):
+            if backend == "auto":
+                return [{"href": "/go/v1/opaque", "title": "Report", "body": "Redirect only."}]
+            return [{"href": "https://example.org/report", "title": "Report", "body": "Sales rose."}]
+
+    monkeypatch.setattr(ddgs, "DDGS", lambda timeout: Provider())
+    assert make_web_search(1)("orchids") == [
+        {"url": "https://example.org/report", "title": "Report", "snippet": "Sales rose."}
+    ]
