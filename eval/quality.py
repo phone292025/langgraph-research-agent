@@ -45,7 +45,7 @@ from pathlib import Path
 
 from research_agent.config import PROJECT_ROOT, load_settings
 from research_agent.graph import ResearchAgent
-from research_agent.grounding import ABSTENTION, OllamaJudge, is_assertion, lexical_support, split_sentences
+from research_agent.grounding import is_abstention, OllamaJudge, is_assertion, lexical_support, split_sentences
 from research_agent.evidence import turn_evidence
 from research_agent.reasoners import OllamaReasoner
 
@@ -105,7 +105,7 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
         "retrieved": any(e in s["url"] for s in evidence for e in expect) if expect else None,
         "cited_expected": bool(expected_ids.intersection(cited_ids)) if expect else None,
         "first_citation_expected": bool(cited_ids and cited_ids[0] in expected_ids) if expect else None,
-        "abstentions": sum(1 for c in sentences if not c.cited and ABSTENTION.search(c.text)),
+        "abstentions": sum(1 for c in sentences if not c.cited and is_abstention(c.text)),
         "claims": [
             {
                 "text": c.text,

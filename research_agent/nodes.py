@@ -16,13 +16,14 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
+from .citations import answer_body, cited_ids, normalize_citations, split_sentences
 from .config import Settings
 from .evidence import distinct_passages, source_key, turn_evidence
-from .grounding import OllamaJudge, answer_body, check_citations, normalize_citations
+from .grounding import OllamaJudge, check_citations, is_assertion
 from .reasoners import (
     META_PATTERN, PRONOUN_PATTERN, SMALL_TALK_PATTERN, SMALL_TALK_REPLY, SOURCE_LIST_PATTERN,
     AnswerContext, HeuristicReasoner, PlanContext,
-    Reasoner, _keywords, comparison_subjects, subject_sources,
+    Reasoner, _keywords, subject_sources,
 )
 from .state import PlanStep, ResearchState, Source, ToolCall
 from .tools import FALLBACKS, ToolRegistry, ToolResult, tokenize
@@ -79,6 +80,15 @@ class Nodes:
     responder: callable
 
 
+FALLBACK_NOTE = "used the offline heuristic instead"
+VERIFY_FAILED_NOTE = "citation verification failed"
+
+
+def fallback_notes(errors: list[str]) -> list[str]:
+    """The notes that say a turn didn't use the configured model or citation check."""
+    return [e for e in errors if FALLBACK_NOTE in e or e.startswith(VERIFY_FAILED_NOTE)]
+
+
 def _with_fallback(primary: Reasoner, backup: Reasoner, method: str, ctx):
     """Call primary.method(ctx). If it raises, use the heuristic and report why."""
     if primary is backup:
@@ -88,7 +98,7 @@ def _with_fallback(primary: Reasoner, backup: Reasoner, method: str, ctx):
     except Exception as exc:  # API errors, refusals, malformed output
         detail = str(exc)
         detail = detail if len(detail) <= 160 else detail[:157] + "..."
-        note = f"{primary.name} {method} step failed ({type(exc).__name__}: {detail}); used the offline heuristic instead"
+        note = f"{primary.name} {method} step failed ({type(exc).__name__}: {detail}); {FALLBACK_NOTE}"
         return getattr(backup, method)(ctx), note
 
 
@@ -401,36 +411,46 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             text = normalize_citations(answer_body(text)).strip()
             if not text:
                 text = extractive.answer(ctx)
-                errors.append("empty answer after removing the model's footer")
+                errors.append(f"empty answer after removing the model's footer; {FALLBACK_NOTE}")
 
         # Citations may point at any source this thread retrieved, including earlier turns',
         # because the model sees earlier answers in the history.
         valid = {s["id"]: s for s in sources}
-        valid.update({s["id"]: s for s in evidence})  # this turn's passages, for the check below
+        # This turn's passages, for the check below. /evidence and the quality eval use the same mapping.
+        valid.update({s["id"]: s for s in turn_evidence(state)})
         # A citation can point at a source that doesn't say what the sentence says, or at a
         # number no source has. Move each such citation to a source that does, or remove it.
         checks: list[dict] = []
         verification_failed = False
-        if settings.verify in {"lexical", "model"}:
+        # A recap describes the conversation, which no source covers, and restates answers the
+        # check already passed. Citation numbers no source has are still removed below.
+        if settings.verify in {"lexical", "model"} and route == "research":
             try:
                 text, checks = check_citations(text, valid, evidence, judge=judge)
             except Exception as exc:
                 verification_failed = True
                 # Discard the entire draft, including any unverified uncited assertions.
                 text = extractive.answer(ctx)
-                errors.append(f"citation verification failed ({type(exc).__name__}: {exc})")
+                errors.append(f"{VERIFY_FAILED_NOTE} ({type(exc).__name__}: {exc})")
                 text, checks = check_citations(text, valid, evidence)
         removed = sum(1 for c in checks if c["action"] == "removed")
         deleted = sum(1 for c in checks if c["action"] == "deleted")
-        if deleted and not text.strip():
+        # A lead-in such as "Key points:" is not an answer on its own.
+        if deleted and not any(c.cited or is_assertion(c.text) for c in split_sentences(text)):
             text = "I couldn't find sources that support an answer to this question."
         if missing:
             text = f"I couldn't find evidence for {', '.join(missing)}, so the comparison is incomplete.\n\n" + text
         # Also sanitize text inserted after checking, such as a question quoted in an abstention.
-        text = re.sub(r"\s*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
+        body = answer_body(text)
+        trailer = text[len(body):]
+        body = normalize_citations(body)
+        text = re.sub(r"[ \t]*\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", body) + trailer
+        # A draft of bare citation numbers, such as "[999]" or "[1]", has no sentence to show.
+        if not split_sentences(text):
+            text = "I couldn't find sources that support an answer to this question."
         # Only sources the answer cites are listed. An answer with no citations gets no list,
         # because listing retrieved-but-unused pages would suggest they support the answer.
-        listed = [valid[n] for n in sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})]
+        listed = [valid[n] for n in sorted(cited_ids(text))]
         # Report tool failures in code, because models (small local ones especially) often
         # skip the prompt's request to mention them. The heuristic reasoner already adds a note.
         tool_failures = [e for e in errors if " failed: " in e]

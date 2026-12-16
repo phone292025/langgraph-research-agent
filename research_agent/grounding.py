@@ -1,14 +1,7 @@
-"""Check that an answer's citations point at sources that support the cited sentence.
+"""Check an answer against its evidence.
 
-Two checks share the same claim splitting:
-
-* ``lexical_support`` is free and runs on every answer. It measures how many of a
-  sentence's content words appear in the sources it cites.
-* ``OllamaJudge`` asks a local model whether the cited sources support the sentence.
-  It is slower, so the eval uses it and the responder only uses it when
-  ``RA_VERIFY=model``.
-
-A claim is one sentence of the answer that carries at least one citation like ``[2]``.
+Lexical verification tests word and number overlap for each citation.
+Model verification also checks uncited assertions and can add citations.
 """
 
 from __future__ import annotations
@@ -16,91 +9,67 @@ from __future__ import annotations
 import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .evidence import passage_sentences
+from .citations import CITATION, Claim, answer_body, normalize_citations, split_claims, split_sentences
 from .reasoners import OllamaReasoner, _inline_refs
 from .state import Source
 from .tools import tokenize
 
-CITATION = re.compile(r"\[(\d+)\]")
-# "... in memory. [2] Next" puts the citation after the full stop. Move it before, so
-# splitting on sentence ends keeps the citation with the sentence it belongs to.
-_CITE_AFTER_STOP = re.compile(r"([.!?]+)((?:[ \t]*\[\d+\])+)")
-_CITATION_ONLY_LINE = re.compile(r"""(?<=[.!?"'”’)])\r?\n[ \t]*((?:\[\d+\][ \t]*)+)(?=\r?$)""", re.M)
-# Where the text the responder or the heuristic appends starts: the source list, the notes
-# about failed tools and changed citations, and the heuristic's offline-mode line.
-_TRAILER = re.compile(
-    r"(?:\A|(?:\r?\n)+)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?(?:Sources|References)(?:\*\*)?:?(?:\*\*)?[ \t]*\r?$"
-    r"|\r?\n\r?\n(?:Sources:|Note: (?:some |\d+ sentences? cited|I left out)|\(Offline heuristic mode)",
-    re.I | re.M,
+# A regex can't tell every abstention from a claim ("The sources don't say, but it's
+# Canberra."), so only the exact sentences the application and the answer prompt write
+# count as abstentions. Every other sentence a model writes is a claim the judge checks.
+FIXED_ABSTENTIONS = frozenset(s.lower() for s in (
+    "I couldn't find sources that answer this.",  # the answer prompt's sentence
+    "I couldn't find sources that answer this question.",
+    "I couldn't find sources that support an answer to this question.",
+))
+# The prompt's sentence for the part of a question the evidence misses. One clause, so it
+# can't carry a claim beside it: "The sources don't cover pricing."
+_UNCOVERED = re.compile(
+    r"The sources don't cover (?!.*\b(?:because|since|as|so|but|although|though|however|yet|while|and|which|that|where)\b)"
+    r"\w+(?:-\w+)*(?: \w+(?:-\w+)*){0,5}\.",
+    re.I,
 )
-
-
-@dataclass
-class Claim:
-    text: str  # the sentence without its citation numbers
-    cited: list[int]  # citation numbers in the order they appear
-    raw: str  # the sentence as written, citations included
-
-
-def answer_body(answer: str) -> str:
-    """The answer without the Sources list and tool-failure note the responder appends."""
-    m = _TRAILER.search(answer)
-    return answer[: m.start()] if m else answer
-
-
-def split_sentences(answer: str) -> list[Claim]:
-    """Every sentence of the answer body, with the citations it carries (possibly none)."""
-    body = normalize_citations(answer_body(answer))
-    claims = []
-    for line in body.splitlines():
-        for sentence in passage_sentences(line):
-            ids = [int(n) for n in CITATION.findall(sentence)]
-            text = CITATION.sub("", sentence)
-            text = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", text)  # bullet or list marker
-            text = re.sub(r"[*`]+|(?<!\w)_+|_+(?!\w)", "", text)  # preserve code identifiers
-            text = re.sub(r"\s+([.,;:!?])", r"\1", text).strip()
-            if text:
-                claims.append(Claim(text=text, cited=list(dict.fromkeys(ids)), raw=sentence))
-    return claims
-
-
-def split_claims(answer: str) -> list[Claim]:
-    """Every sentence of the answer body that cites at least one source."""
-    return [c for c in split_sentences(answer) if c.cited]
-
-
-# "I couldn't find...", "The sources don't say...": telling the user what is missing is not a claim.
-ABSTENTION = re.compile(
-    r"\b(?:I|we|(?:the |these |available |provided |retrieved )*"
-    r"(?:sources?|evidence|documents?|passages?|notes?|context|search results)(?: provided| retrieved| above)?)\s+"
-    r"(?:couldn't|could not|can't|cannot|don't|do not|doesn't|does not|didn't|did not)\s+"
-    r"(?:find|know|say|cover|mention|contain|include|address|answer|explain|specify|describe)\b"
-    # "It" can be the subject of a real claim ("It does not include memory"), so only verbs about saying count.
-    r"|\b(?:it|this|that)\s+(?:doesn't|does not)\s+(?:say|mention|specify)\b"
-    r"|\bno (?:information|sources?|evidence|details?|mention)\b|\bnot (?:covered|mentioned|stated|specified)\b",
+# Lead-ins the prompt and the heuristic write. Any other line ending in a colon is judged:
+# "LangGraph runs on wind turbines:" states something.
+_LEAD_IN = re.compile(
+    r"(?:here(?:'s| is| are) what (?:i found|the (?:sources|evidence) says?)"
+    r"(?: on \"[^\"\n]{1,300}\")?"  # the offline summary quotes the question
+    r"|in (?:short|summary)|summary|overview|key (?:points|findings))\s*:",
+    re.I,
+)
+# Other sentences only the application writes.
+_APP_SENTENCE = re.compile(
+    r"Try rephrasing the question or check your network connection\."
+    r"|I couldn't find evidence for [^.]{1,200}, so the comparison is incomplete\.",
     re.I,
 )
 
-# Advice to the user that follows an abstention, such as "Try rephrasing the question".
-_RETRY_HINT = re.compile(r"^(?:try|please try) (?:rephrasing|asking|again)\b", re.I)
+
+def _plain(text: str) -> str:
+    return text.strip().strip("\"'“”").strip()
+
+
+def is_abstention(text: str) -> bool:
+    """True for one of the fixed sentences that say the sources lack an answer."""
+    text = _plain(text)
+    return text.lower() in FIXED_ABSTENTIONS or bool(_UNCOVERED.fullmatch(text))
 
 
 def is_assertion(text: str) -> bool:
-    """True for a sentence that states something about the world and so needs a source.
-
-    Exclude abstentions, retry hints, questions, lead-ins and single-word labels.
-    """
-    text = text.strip()
-    if not text or text[-1] in ":?" or ABSTENTION.search(text) or _RETRY_HINT.match(text):
+    """True for a sentence that needs a source: anything but a fixed sentence, a known lead-in or a question."""
+    text = _plain(text)
+    # A tag question or a statement followed by a question still needs support.
+    question = (
+        text.endswith("?") and not re.search(r"[.!]\s", text)
+        and re.match(r"(?:who|what|when|where|why|how|which|can|could|do|does|did|would|is|are|should)\b", text, re.I)
+    )
+    if not text or question or _LEAD_IN.fullmatch(text) or is_abstention(text) or _APP_SENTENCE.fullmatch(text):
         return False
-    words = len(set(tokenize(text)))
-    # Two content words make a claim only as a full sentence: "Storage is free." but not a label like "Thread IDs".
-    return words >= 3 or (words == 2 and text[-1] in ".!") or bool(_NUMBER.search(text))
+    return bool(re.search(r"\w", text))
 
 
 def source_text(source: Source) -> str:
@@ -129,6 +98,8 @@ SUPPORT_THRESHOLD = 0.4
 # Moving a citation says a source the model never chose backs the sentence, so it needs the
 # bar every supported claim in that set cleared. Two shared words out of five is not enough.
 MOVE_THRESHOLD = 0.5
+# With the model check, how many qualifying sources the judge may try for a failed citation.
+MOVE_TRIES = 2
 # Judge calls in flight at once. A server with fewer parallel slots queues the rest.
 JUDGE_WORKERS = 4
 
@@ -167,19 +138,6 @@ def unsupported_numbers(claim: str, sources: list[Source]) -> set[str]:
 def lexically_supported(claim: str, sources: list[Source], threshold: float = SUPPORT_THRESHOLD) -> bool:
     """The word-overlap test: enough shared content words and no number the sources lack."""
     return lexical_support(claim, sources) >= threshold and not unsupported_numbers(claim, sources)
-
-
-def normalize_citations(text: str) -> str:
-    """Move citations that follow a full stop to before it: "x. [2]" becomes "x [2]."."""
-    # Expand grouped references before validating each number, including when
-    # lexical and model verification are both disabled.
-    text = re.sub(r"\[(\d+(?:[ \t]*,[ \t]*\d+)+)\]",
-                  lambda m: "".join(f"[{n.strip()}]" for n in m[1].split(",")), text)
-    text = re.sub(r"\[\d{11,}\]", "", text)
-    # Some drafts wrap trailing citations onto their own line. A line that also
-    # contains prose can start a new claim, so keep its citations on that line.
-    text = _CITATION_ONLY_LINE.sub(lambda m: " " + m[1].rstrip(), text)
-    return _CITE_AFTER_STOP.sub(lambda m: f"{m.group(2)}{m.group(1)}", text)
 
 
 def _with_citations(raw: str, ids: list[int]) -> str:
@@ -263,11 +221,21 @@ def check_citations(
                 keep = []
             new_ids = keep
             if not keep:
-                others = [s for s in evidence if s["id"] not in known]
-                best = max(others, key=lambda s: lexical_support(claim.text, [s]), default=None)
-                if best is not None and lexically_supported(claim.text, [best], max(threshold, MOVE_THRESHOLD)) and (
-                    judge is None or judge.supports(claim.text, [best]).verdict == "supported"
-                ):
+                # The closest source by words may fail the number check while another passes.
+                others = sorted(
+                    (s for s in evidence if s["id"] not in known),
+                    key=lambda s: lexical_support(claim.text, [s]),
+                    reverse=True,
+                )
+                qualifying = [s for s in others if lexically_supported(claim.text, [s], max(threshold, MOVE_THRESHOLD))]
+                if judge is None:
+                    best = qualifying[0] if qualifying else None
+                else:
+                    best = next(
+                        (s for s in qualifying[:MOVE_TRIES] if judge.supports(claim.text, [s]).verdict == "supported"),
+                        None,
+                    )
+                if best is not None:
                     action, new_ids = "moved", [best["id"]]
                 else:
                     action, new_ids = ("removed" if judge is None else "deleted"), []
@@ -275,14 +243,16 @@ def check_citations(
                 action = "dropped"
         return known, scores, reason, action, new_ids
 
-    # Place each sentence in the answer first. A sentence that can't be found is left as it
-    # is, so it gets no verdict and a judge error on it can't discard the draft.
+    # Place each sentence in the answer first, before any judge call.
     placed, cursor = [], 0
     for claim in split_sentences(body):
         pos = body.find(claim.raw, cursor)
-        if pos >= 0:
-            placed.append((claim, pos))
-            cursor = pos + len(claim.raw)
+        if pos < 0:
+            # Every sentence must get a verdict. The responder treats this as a failed check
+            # and falls back to the offline summary.
+            raise ValueError(f"could not place a sentence for checking: {claim.raw[:60]!r}")
+        placed.append((claim, pos))
+        cursor = pos + len(claim.raw)
     claims = [claim for claim, _ in placed]
     # Each sentence's verdict is independent. An Ollama server that serves requests in
     # parallel (two on an 8 GB laptop GPU) finishes them sooner when they arrive together.

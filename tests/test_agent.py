@@ -750,15 +750,35 @@ def test_cli_piped_conversation_handles_restart_and_thread_switch(settings, monk
     assert "other, default" in out
 
 
-def test_reopening_a_legacy_local_citation_preserves_its_number(settings):
-    with ResearchAgent(settings) as agent:
-        first = agent.ask("t", "What is LangGraph?")
-        old = [{k: v for k, v in s.items() if k != "document_id"} for s in first["sources"]]
-        agent.graph.update_state({"configurable": {"thread_id": "t"}}, {"sources": old})
-    with ResearchAgent(settings) as agent:
-        second = agent.ask("t", "What is LangGraph?")
-    assert first["turn_source_ids"] == second["turn_source_ids"]
-    assert len(first["sources"]) == len(second["sources"])
+def test_a_recap_keeps_its_sentences_about_the_conversation_under_the_model_check(settings, monkeypatch):
+    # The judge sees sources, not the conversation, so it rejected every sentence of a recap.
+    from research_agent.grounding import OllamaJudge, SupportVerdict
+
+    monkeypatch.setattr(OllamaJudge, "supports", lambda self, claim, sources: SupportVerdict(
+        reason="x", verdict="supported" if "library" in claim else "not_supported"))
+    agent = make_agent(settings.with_overrides(verify="model"),
+                       ScriptedReasoner([], ["LangGraph is a library [1].", "You first asked what LangGraph is."]))
+    agent.ask("t", "What is LangGraph?")
+    state = agent.ask("t", "Summarize our conversation so far")
+    assert state["route"] == "answer"
+    assert "You first asked what LangGraph is." in state["answer"]
+    assert not state["citation_checks"]
+
+
+def test_a_recap_keeps_a_later_turns_citation_of_a_reused_source(settings, tmp_path):
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    (kb / "plant.md").write_text(
+        "# Plant\n\n## Maintenance schedule\n\n"
+        "The amber inspection of the press line happens every April. Crews check hydraulic seals and guards. "
+        "Results go into the maintenance log. Supervisors sign the log. Spare parts are ordered after review. "
+        "The violet calibration of the scales happens every December. Technicians use certified weights.\n",
+        encoding="utf-8",
+    )
+    agent = make_agent(settings.with_overrides(kb_dir=str(kb)))
+    agent.ask("t", "When is the amber inspection?")
+    agent.ask("t", "When is the violet calibration of the scales?")
+    assert not agent.ask("t", "Recap please")["citation_checks"]
 
 
 @pytest.mark.parametrize("first", ["What is ERP used for?", "What is ERP good for?", "What is ERP for?"])
@@ -782,6 +802,20 @@ def test_mode_settings_ignore_case_and_treat_empty_as_the_default(monkeypatch, v
     assert settings.verify == "auto" and settings.retrieval == "auto"
 
 
+def test_a_draft_left_with_only_a_heading_after_deletion_says_it_found_nothing(settings, monkeypatch):
+    from research_agent.grounding import OllamaJudge, SupportVerdict
+
+    monkeypatch.setattr(OllamaJudge, "supports", lambda self, claim, sources: SupportVerdict(reason="x", verdict="not_supported"))
+    from research_agent.grounding import is_assertion
+
+    draft = "Key points:\n- LangGraph runs on wind turbines [1]."
+    assert not is_assertion("Key points:"), "a known lead-in survives the check on its own"
+    state = make_agent(settings.with_overrides(verify="model"), ScriptedReasoner([], [draft])).ask("t", "What is LangGraph?")
+    assert state["answer"].startswith("I couldn't find sources that support an answer")
+    assert "Key points" not in state["answer"] and "wind" not in state["answer"]
+    assert [c["action"] for c in state["citation_checks"]] == ["deleted"]
+
+
 @pytest.mark.parametrize("question, sides", [
     ("Compare ERP and MES in a factory", ["ERP", "MES"]),
     ("Compare ERP and MES in the plant", ["ERP", "MES"]),
@@ -796,6 +830,17 @@ def test_a_follow_up_comparison_drops_purpose_and_setting_words_from_the_topic(s
     agent = make_agent(settings)
     agent.ask("t", "What is ERP used for in manufacturing?")
     assert agent.ask("t", "How does it compare to MES?")["comparison"] == ["ERP", "MES"]
+
+
+def test_a_model_draft_that_is_only_a_footer_is_reported_as_a_fallback(settings):
+    from research_agent.nodes import fallback_notes
+
+    class FakeModel(ScriptedReasoner):
+        name = "ollama"
+
+    agent = make_agent(settings.with_overrides(verify="off"), FakeModel([], ["Sources:\n[1] LangGraph"]))
+    state = agent.ask("t", "What is LangGraph?")
+    assert fallback_notes(state["errors"])
 
 
 @pytest.mark.parametrize("question, sides", [
@@ -815,12 +860,42 @@ def test_a_follow_up_comparison_after_a_question_with_a_setting(settings):
     assert not state["gaps"]
 
 
+@pytest.mark.parametrize("question", [
+    "Which sources did you cite in your answer?",
+    "Which sources did you use for that?",
+])
+def test_a_question_about_the_last_answers_sources_lists_them_from_memory(settings, question):
+    agent = make_agent(settings)
+    last = agent.ask("t", "Compare ERP and MES")["answer"]
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", last.split("\n\nSources:")[0])}
+    state = agent.ask("t", question)
+    assert state["route"] == "answer"
+    assert {int(n) for n in re.findall(r"^- \[(\d+)\]", state["answer"], re.M)} == cited
+
+
+@pytest.mark.parametrize("question", ["Which sources did you cite?", "Which sources have you cited so far?"])
+def test_a_request_for_cited_sources_lists_only_cited_ones(settings, question):
+    agent = make_agent(settings)
+    last = agent.ask("t", "Compare ERP and MES")["answer"]
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", last.split("\n\nSources:")[0])}
+    assert cited < {s["id"] for s in agent.state("t")["sources"]}, "the test needs uncited sources"
+    listing = agent.ask("t", question)["answer"]
+    assert {int(n) for n in re.findall(r"^- \[(\d+)\]", listing, re.M)} == cited
+
+
 def test_a_summary_of_research_on_a_new_subject_is_researched(settings):
     agent = make_agent(settings)
     agent.ask("t", "What is LangGraph?")
     state = agent.ask("t", "Summarize the research on ERP.")
     assert state["route"] == "research"
     assert "ERP" in state["answer"]
+
+
+@pytest.mark.parametrize("draft", ["[999]", "[1]"])
+def test_a_draft_of_bare_citation_numbers_becomes_the_abstention(settings, draft):
+    state = make_agent(settings, ScriptedReasoner([], [draft])).ask("t", "What is LangGraph?")
+    assert state["answer"].startswith("I couldn't find sources that support an answer")
+    assert "Sources:" not in state["answer"]
 
 
 def test_a_follow_up_comparison_uses_the_named_subject_not_the_models_topic(settings):
@@ -844,6 +919,23 @@ def test_comparison_instructions_are_not_part_of_the_subject(question):
     assert comparison_subjects(question, "") == ["ERP", "MES"]
 
 
+def test_sources_for_my_last_question_lists_only_the_last_answers_citations(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    last = agent.ask("t", "Compare ERP and MES")["answer"]
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", last.split("\n\nSources:")[0])}
+    listing = agent.ask("t", "Which sources did you cite for my last question?")["answer"]
+    assert {int(n) for n in re.findall(r"^- \[(\d+)\]", listing, re.M)} == cited
+
+
+def test_listing_sources_does_not_change_what_the_agent_says_it_cited(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "Compare ERP and MES")
+    first = agent.ask("t", "Which sources did you cite?")["answer"]
+    agent.ask("t", "List your sources")
+    assert agent.ask("t", "Which sources did you cite?")["answer"] == first
+
+
 @pytest.mark.parametrize("question, subject", [
     ("What does an ERP system do in a factory?", "ERP"),
     ("What is a WMS responsible for?", "WMS"),
@@ -859,6 +951,15 @@ def test_a_comparison_after_a_what_does_question_finds_both_sides(settings):
     agent.ask("t", "What does an ERP system do in a factory?")
     state = agent.ask("t", "How does it compare to MES?")
     assert state["comparison"] == ["ERP", "MES"] and not state["gaps"]
+
+
+def test_sources_cited_in_the_answer_means_the_last_answer(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "Compare ERP and MES")
+    last = agent.ask("t", "What is LangGraph?")["answer"]
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", last.split("\n\nSources:")[0])}
+    listing = agent.ask("t", "Which sources did you cite in the answer?")["answer"]
+    assert {int(n) for n in re.findall(r"^- \[(\d+)\]", listing, re.M)} == cited
 
 
 def test_build_graph_resolves_the_automatic_citation_check(settings):
@@ -921,6 +1022,24 @@ def test_summarize_your_answer_about_a_subject_is_a_recap(settings):
     agent.ask("t", "What is ERP?")
     state = agent.ask("t", "Summarize your answer about ERP.")
     assert state["route"] == "answer"
+
+
+def test_recap_about_open_source_is_not_a_source_listing(settings):
+    with ResearchAgent(settings) as agent:
+        agent.ask("t", "What is LangGraph?")
+        recap = agent.ask("t", "Summarize your answer about open-source software.")
+    assert "Recap" in recap["answer"] and "LangGraph" in recap["answer"]
+
+
+def test_reopening_a_legacy_local_citation_preserves_its_number(settings):
+    with ResearchAgent(settings) as agent:
+        first = agent.ask("t", "What is LangGraph?")
+        old = [{k: v for k, v in s.items() if k != "document_id"} for s in first["sources"]]
+        agent.graph.update_state({"configurable": {"thread_id": "t"}}, {"sources": old})
+    with ResearchAgent(settings) as agent:
+        second = agent.ask("t", "What is LangGraph?")
+    assert first["turn_source_ids"] == second["turn_source_ids"]
+    assert len(first["sources"]) == len(second["sources"])
 
 
 def test_the_lock_follows_a_passed_in_checkpointer(tmp_path):

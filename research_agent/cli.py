@@ -15,10 +15,10 @@ import sqlite3
 import sys
 import textwrap
 
+from .citations import cited_ids
 from .config import load_settings
 from .evidence import turn_evidence
 from .graph import ResearchAgent
-from .grounding import split_claims
 
 DIM, BOLD, CYAN, YELLOW, RED, GREEN, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m", "\033[0m"
 if not sys.stdout.isatty() or "NO_COLOR" in os.environ:
@@ -36,7 +36,8 @@ def print_event(node: str, update: dict) -> None:
     if node == "planner":
         steps = update.get("plan", [])
         print(f"{tag} route={BOLD}{update.get('route')}{RESET}  topic='{update.get('topic', '')}'")
-        print(f"{DIM}         {_short(update.get('rationale', ''), 110)}{RESET}")
+        count = f" Planned {len(steps)} tool calls." if steps else ""
+        print(f"{DIM}         {_short(update.get('rationale', ''), 110)}{count}{RESET}")
         for s in steps:
             print(f"{DIM}         -> {s['tool']}('{_short(s['query'], 60)}'){RESET}")
     elif node == "researcher":
@@ -64,7 +65,8 @@ def print_event(node: str, update: dict) -> None:
         summary = ", ".join(f"{n} {a}" for a, n in counts.items() if n)
         print(f"{tag} answer written; citation check: {summary}")
         for c in checks:
-            print(f"{DIM}         {c['action']} {c['cited']} -> {c['kept']}: {_short(c['claim'], 70)}{RESET}")
+            cited = c["cited"] + c.get("invented", [])
+            print(f"{DIM}         {c['action']} {cited} -> {c['kept']}: {_short(c['claim'], 70)}{RESET}")
 
 
 def print_answer(state: dict) -> None:
@@ -101,7 +103,7 @@ def show_evidence(state: dict, arg: str = "") -> None:
     if state.get("route") != "research":
         print("The last turn has no research passages. Use /sources for the thread's source list.")
         return
-    cited = {n for claim in split_claims(state.get("answer", "")) for n in claim.cited}
+    cited = cited_ids(state.get("answer", ""))
     current = {s["id"]: s for s in turn_evidence(state)}
     visible = {s["id"]: s for s in state.get("sources", []) if s["id"] in cited}
     visible.update(current)

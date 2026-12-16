@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from .citations import cited_ids
 from .evidence import passage_sentences
 from .state import Message, Source
 from .tools import FOOTNOTE, tokenize
@@ -140,10 +141,15 @@ Answer the user's latest question using ONLY the numbered evidence provided.
   brackets, like [2] or [1][3]. Cite only numbers from the evidence list.
 - If no source says something, leave it out, even if you know it is true. Never fill a gap
   from your own knowledge.
+- The question may be a short search phrase, or use other words than the evidence. Evidence
+  about the same idea answers it, for example a passage on cutting spending answers "ways to
+  keep costs down".
 - If the evidence does not answer the question, reply only with this sentence and nothing
   else: "I couldn't find sources that answer this." Never ask the user to provide sources.
-- If the evidence covers part of the question, answer that part and name the part it
-  doesn't cover. If sources conflict, say so.
+- Stop once you have answered the question. Do not discuss missing details the user
+  didn't ask for. Only if the user explicitly asks several questions and one cannot be
+  answered, add "The sources don't cover <missing part>." Use a short noun phrase for
+  the missing part. If sources conflict, say so.
 - Do not add a sources list at the end; the application appends one.
 - Keep it under about 250 words unless the user asks for more.
 
@@ -229,8 +235,6 @@ class OllamaReasoner:
     @staticmethod
     def available(model: str, base_url: str) -> tuple[bool, str]:
         """Is the Ollama server running with this model pulled? Returns (ok, reason)."""
-        import requests
-
         from .ollama_http import SESSION
 
         try:
@@ -284,7 +288,7 @@ class OllamaReasoner:
         return decision
 
     def answer(self, ctx: AnswerContext) -> str:
-        text = self.chat(RESPONDER_SYSTEM, build_answer_prompt(ctx), None, 0.3)
+        text = self.chat(RESPONDER_SYSTEM, build_answer_prompt(ctx), None, 0.0)
         if not text:
             raise ReasonerError("local model returned an empty answer")
         return text
@@ -308,14 +312,26 @@ SOURCE_LIST_PATTERN = re.compile(
     r"\s*(?:(?:can|could|would|will) you\s+)?(?:please\s+)?(?:what|which|list|show(?: me)?)\s+(?:(?:are|were) )?"
     r"(?:(?:the|your|our) )?sources?"
     r"(?: (?:did you (?:use|cite)|(?:have you|you(?:'ve)?) (?:used|cited)))?"
-    r"(?: so far| (?:in|for|from) (?:that|this|(?:your|the) (?:last|previous)) (?:answer|reply|response))?"
+    r"(?: so far| (?:in|for|from) (?:(?:that|this|(?:your|the|my)(?: last| previous)?) (?:answer|reply|response|question)|that|this|it))?"
     r"\s*[.?!]*\s*",
     re.I,
 )
 # "Which sources did you cite in that answer?" asks about the last answer, not the whole thread.
 LAST_ANSWER_PATTERN = re.compile(
-    r"\b(?:that|the last|your last|the previous|your previous|this) (?:answer|reply|response)\b", re.I
+    r"\b(?:that|this|your|the|my|(?:the|your|my) (?:last|previous)) (?:answer|reply|response|question)\b"
+    r"|\b(?:for|in|from) (?:that|this|it)\s*[.?!]*\s*$",
+    re.I,
 )
+# "Which sources did you cite?" asks for citations, not everything the searches collected.
+CITED_PATTERN = re.compile(r"\bcit(?:e|ed)\b", re.I)
+
+
+# The agent's own source listings. Their "- [3] Title" lines are not citations.
+LISTING_REPLY = re.compile(
+    r"(?:So far in this conversation I've|My last answer (?:cited|didn't)|I've collected no|I haven't cited)"
+)
+
+
 # The whole message is a greeting, thanks or similar, with nothing to research.
 SMALL_TALK_PATTERN = re.compile(
     r"^\s*(hi|hello|hey|yo|hiya|thanks|thank you|thx|ty|ok|okay|cool|nice|great|bye|goodbye|"
@@ -677,17 +693,22 @@ class HeuristicReasoner:
 
     def _answer_from_memory(self, ctx: AnswerContext) -> str:
         q = ctx.question.lower()
-        past = [m for m in ctx.history if m["role"] == "assistant"]
-        if "source" in q:
+        past = [m for m in ctx.history if m["role"] == "assistant" and not LISTING_REPLY.match(m["content"])]
+        if SOURCE_LIST_PATTERN.fullmatch(q):
             if not ctx.evidence:
                 return "I've collected no sources in this conversation yet."
             if past and LAST_ANSWER_PATTERN.search(q):
-                body = past[-1]["content"].split("\n\nSources:")[0]
-                cited = {int(n) for n in re.findall(r"\[(\d+)\]", body)}
+                cited = cited_ids(past[-1]["content"])
                 used = [s for s in ctx.evidence if s["id"] in cited]
                 if not used:
                     return "My last answer didn't cite any sources."
                 lines = [f"My last answer cited {len(used)} source{'s' if len(used) != 1 else ''}:"]
+            elif CITED_PATTERN.search(q):
+                cited = set().union(*(cited_ids(m["content"]) for m in past))
+                used = [s for s in ctx.evidence if s["id"] in cited]
+                if not used:
+                    return "I haven't cited any sources in this conversation yet."
+                lines = [f"So far in this conversation I've cited {len(used)} source{'s' if len(used) != 1 else ''}:"]
             else:
                 used = ctx.evidence
                 lines = [f"So far in this conversation I've used {len(used)} sources:"]

@@ -48,7 +48,7 @@ def test_an_uncited_false_sentence_makes_the_answer_unfaithful(settings):
 
 
 def test_an_answer_that_only_abstains_is_not_counted_as_faithful(settings):
-    row = scored(settings, "The sources don't say how LangGraph is licensed.")
+    row = scored(settings, "I couldn't find sources that answer this.")
     assert row["claims"] == [] and row["abstentions"] == 1
     assert row["faithful"] is None
     assert quality.summarize([row], judged=False)["citation_coverage"] == "-"

@@ -28,7 +28,7 @@ from pathlib import Path
 
 from research_agent.config import load_settings
 from research_agent.graph import ResearchAgent
-from research_agent.grounding import ABSTENTION, is_assertion, split_sentences
+from research_agent.grounding import is_abstention, is_assertion, split_sentences
 from research_agent.tools import ToolRegistry
 
 CASES = Path(__file__).with_name("cases.json")
@@ -72,7 +72,7 @@ def eval_answer_sources(cases: list[dict], agent: ResearchAgent, has_book: bool)
             kind = "abstention"
             wanted = "an explicit abstention without citations"
             ok = (
-                not cited and any(ABSTENTION.search(c.text) for c in claims)
+                not cited and any(is_abstention(c.text) for c in claims)
                 and not any(is_assertion(c.text) for c in claims)
                 and any(c["ok"] for c in state["tool_log"])
             )

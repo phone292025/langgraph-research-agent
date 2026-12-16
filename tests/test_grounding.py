@@ -13,8 +13,10 @@ from research_agent.grounding import (
     OllamaJudge,
     SupportVerdict,
     check_citations,
+    is_abstention,
     is_assertion,
     lexical_support,
+    normalize_citations,
     split_claims,
     split_sentences,
     unsupported_numbers,
@@ -87,8 +89,8 @@ def test_wrapped_citation_stays_with_its_claim_and_next_line_keeps_its_own():
     assert changes[0]["cited"] == [1]
 
 
-def test_abstentions_and_retry_hints_are_not_claims():
-    assert not is_assertion("I couldn't find sources that answer the question.")
+def test_fixed_abstentions_and_retry_hints_are_not_claims():
+    assert not is_assertion("I couldn't find sources that answer this question.")
     assert not is_assertion("Try rephrasing the question or check your network connection.")
     assert not is_assertion("What does the checkpointer store?")
     assert is_assertion("Try-except blocks catch the error inside the tool.")
@@ -177,17 +179,17 @@ def test_judge_checks_uncited_sentences_and_deletes_unsupported_ones():
         "Here is what the sources say:\n"
         "- LangGraph runs exclusively on wind turbines.\n"
         "- A checkpointer saves state after every node [1].\n"
-        "The sources don't say how fast SqliteSaver is."
+        "The sources don't cover how fast SqliteSaver is."
     )
     judge = WindJudge()
     new, checks = check_citations(text, SOURCES, list(SOURCES.values()), judge=judge)
     assert new == (
         "Here is what the sources say:\n"
         "- A checkpointer saves state after every node [1].\n"
-        "The sources don't say how fast SqliteSaver is."
+        "The sources don't cover how fast SqliteSaver is."
     )
     assert [c["action"] for c in checks] == ["deleted"]
-    assert not any("sources say" in c or "don't say" in c for c in judge.claims), "lead-ins and abstentions aren't judged"
+    assert not any("sources say" in c or "don't cover" in c for c in judge.claims), "lead-ins and fixed abstentions aren't judged"
 
 
 def test_lexical_mode_leaves_uncited_sentences_alone():
@@ -402,22 +404,52 @@ def test_short_factual_claim_and_negative_claim_are_checked():
     assert is_assertion("Storage is free.")
     assert is_assertion("Algolia does not support offline mode.")
     assert is_assertion("The graph does not include persistent memory.")
-    assert not is_assertion("The sources do not include this information.")
+    assert not is_assertion("The sources don't cover licensing.")
 
 
 @pytest.mark.parametrize("text", [
     "The evidence provided does not include specific information about licensing.",
     "The context does not mention the license.",
     "It doesn't say how LangGraph is licensed.",
+    "There is no information about pricing.",
+    "Unfortunately, the sources do not cover pricing.",
+    "The sources don't say, but it's Canberra.",
+    "The sources don't cover pricing, but it's Canberra.",
+    "Thread IDs",
+    "Canberra.",
 ])
-def test_abstentions_about_the_evidence_are_not_claims(text):
-    assert not is_assertion(text)
+def test_free_form_text_is_judged_because_only_fixed_sentences_skip_the_judge(text):
+    # A regex can't tell every abstention from a claim, so the judge sees anything not fixed.
+    assert is_assertion(text)
+    assert not is_abstention(text)
 
 
-def test_a_two_word_label_is_not_a_claim_but_a_short_sentence_is():
-    assert not is_assertion("Thread IDs")
+def test_a_short_sentence_is_a_claim():
     assert is_assertion("Storage is free.")
     assert is_assertion("It does not include persistent memory.")
+
+
+@pytest.mark.parametrize("text", [
+    "The sources don't say why, but LangGraph runs on wind turbines.",
+    "LangGraph stores no information about its users.",
+    "Pricing is not covered by the warranty.",
+    "It is proprietary.",
+])
+def test_a_claim_next_to_or_shaped_like_an_abstention_is_still_a_claim(text):
+    assert is_assertion(text)
+    assert not is_abstention(text)
+
+
+@pytest.mark.parametrize("text", [
+    "I couldn't find sources that support an answer to this question.",
+    "I couldn't find sources that answer this.",
+    '"I couldn\'t find sources that answer this."',
+    "The sources don't cover pricing.",
+])
+def test_a_fixed_abstention_is_an_abstention(text):
+    assert is_abstention(text)
+    assert not is_assertion(text)
+
 
 def test_code_identifier_keeps_underscores_in_claims():
     claim, = split_claims("Use `add_conditional_edges` in the **graph** [2].")
@@ -456,3 +488,173 @@ def test_model_source_section_is_replaced_even_without_blank_line(settings, head
     state = ask_scripted(settings.with_overrides(verify="off"), draft)
     assert "Bogus URL" not in state["answer"]
     assert state["answer"].count("Sources:") == 1
+
+
+def test_a_failed_citation_moves_to_the_best_source_that_passes_not_the_closest_one():
+    sources = [
+        src(1, "The default recursion limit is 25 steps."),
+        src(2, "The default recursion limit is 35 steps."),
+        src(3, "Recursion limit: 50 steps."),
+    ]
+    text, checks = check_citations("The default recursion limit is 50 steps [1].", {s["id"]: s for s in sources}, sources)
+    assert text == "The default recursion limit is 50 steps [3]."
+    assert checks[0]["action"] == "moved"
+
+
+@pytest.mark.parametrize("text", [
+    "While the sources don't say why, LangGraph runs on wind turbines.",
+    "Although the evidence does not mention it, LangGraph costs 5 dollars.",
+    "It's proprietary.",
+])
+def test_a_claim_after_a_leading_abstention_clause_or_a_contraction_is_a_claim(text):
+    assert is_assertion(text)
+    assert not is_abstention(text)
+
+
+def test_a_draft_with_citations_on_their_own_lines_is_still_checked():
+    judge = WindJudge()
+    text, checks = check_citations(
+        "LangGraph runs on wind turbines.\n[1]\n[2]\n[3]", SOURCES, list(SOURCES.values()), judge=judge
+    )
+    assert "wind turbines" not in text
+    assert any("wind turbines" in c for c in judge.claims)
+
+
+def test_a_citation_before_the_stop_ends_the_sentence_even_before_lowercase():
+    claims = split_sentences("LangGraph manages shared state between workflow steps [1]. pip installs packages [2].")
+    assert [c.cited for c in claims] == [[1], [2]]
+
+
+def test_a_rejected_move_tries_the_next_qualifying_source():
+    class OnlyThree:
+        def supports(self, claim, sources):
+            ok = [s["id"] for s in sources] == [3]
+            return SupportVerdict(reason="x", verdict="supported" if ok else "not_supported")
+
+    sources = [
+        src(1, "Graphs have nodes and edges."),
+        src(2, "LangGraph does not support persistent state."),
+        src(3, "LangGraph supports persistent state through checkpointers."),
+    ]
+    text, checks = check_citations(
+        "LangGraph supports persistent state [1].", {s["id"]: s for s in sources}, sources, judge=OnlyThree()
+    )
+    assert text == "LangGraph supports persistent state [3]."
+    assert checks[0]["action"] == "moved"
+
+
+@pytest.mark.parametrize("text", [
+    "The sources don't cover pricing because LangGraph runs on wind turbines.",
+    "LangGraph runs on wind turbines:",
+    "LangGraph läuft mit Windkraft.",
+])
+def test_a_claim_shaped_like_a_fixed_sentence_or_lead_in_is_judged(text):
+    assert is_assertion(text)
+
+
+def test_a_known_lead_in_is_not_judged():
+    assert not is_assertion("Here is what the sources say:")
+    # The offline summary quotes the whole question in its lead-in.
+    assert not is_assertion('Here\'s what I found on "What are common ways an agent fails, and how should it degrade?":')
+
+
+@pytest.mark.parametrize("text", [
+    "A checkpointer saves a snapshot of the state after every node\n[3]",
+    "A checkpointer saves a snapshot of the state after every node.\n\n[3]",
+])
+def test_an_orphan_citation_after_unpunctuated_prose_or_a_blank_line_is_checked(text):
+    class Recording:
+        def __init__(self):
+            self.cited = []
+
+        def supports(self, claim, sources):
+            self.cited.append(sorted(s["id"] for s in sources))
+            return SupportVerdict(reason="test", verdict="not_supported" if [s["id"] for s in sources] == [3] else "supported")
+
+    judge = Recording()
+    checked, changes = check_citations(text, SOURCES, list(SOURCES.values()), judge=judge)
+    assert judge.cited[0] == [3], "the sentence was judged against the source it cites"
+    assert changes[0]["action"] == "moved" and changes[0]["kept"] == [1]
+    assert checked.startswith("A checkpointer saves a snapshot of the state after every node") and "[1]" in checked
+    assert "[3]" not in checked
+
+@pytest.mark.parametrize("text", [
+    "The sources show that LangGraph runs on wind turbines:",
+    "Here is why LangGraph runs on wind turbines:",
+])
+def test_a_free_form_heading_is_judged(text):
+    assert is_assertion(text)
+
+
+@pytest.mark.parametrize("text", [
+    "The sources don't cover pricing - it's free.",
+    "The sources don't cover pricing -- free.",
+])
+def test_a_dash_clause_after_the_uncovered_part_is_judged(text):
+    assert is_assertion(text)
+
+
+def test_a_statement_joined_to_a_question_is_still_judged():
+    judge = WindJudge()
+    check_citations("LangGraph sells wind turbines in the U.S. Would you like details?",
+                    SOURCES, list(SOURCES.values()), judge=judge)
+    assert judge.claims, "the statement before the question went to the judge"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("LangGraph is a library [ 1 ].", "LangGraph is a library [1]."),
+    ("LangGraph is a library [1-3].", "LangGraph is a library [1][2][3]."),
+    ("LangGraph is a library [1\u20133].", "LangGraph is a library [1][2][3]."),
+    ("LangGraph is a library [1-400].", "LangGraph is a library."),
+    ("LangGraph is a library [ 1, 3-4 ].", "LangGraph is a library [1][3][4]."),
+    ("LangGraph is a library [ 1 - 4 ].", "LangGraph is a library [1][2][3][4]."),
+    ("LangGraph is a library [1--3].", "LangGraph is a library."),
+])
+def test_padded_citations_and_ranges_become_plain_citations(raw, expected):
+    assert normalize_citations(raw) == expected
+
+
+def test_a_citation_line_before_any_text_is_dropped():
+    assert normalize_citations("[1]\nI couldn't find sources that answer this.") == "I couldn't find sources that answer this."
+
+
+def test_huge_range_is_discarded_before_integer_conversion():
+    assert normalize_citations("A claim [1-" + "9" * 5000 + "].") == "A claim."
+
+
+@pytest.mark.parametrize("verify", ["off", "lexical"])
+def test_multiple_unattached_citations_never_reach_a_source_list(settings, verify):
+    draft = "[1]\n[2]\n\n[3]\nI couldn't find sources that answer this."
+    with ResearchAgent(settings.with_overrides(verify=verify), reasoner=ScriptedReasoner([], [draft])) as agent:
+        answer = agent.ask("t", "What is LangGraph?")["answer"]
+        listing = agent.ask("t", "Which sources did you cite?")["answer"]
+    assert answer == "I couldn't find sources that answer this."
+    assert "haven't cited" in listing
+
+
+def test_tool_failure_note_cannot_supply_a_citation(settings):
+    settings = settings.with_overrides(offline=False, fail_tools=frozenset({"web_search", "wikipedia"}))
+    with ResearchAgent(settings) as agent:
+        agent.ask("t", "What is LangGraph?")
+        answer = agent.ask("t", "Compare ERP and WMS [1]")["answer"]
+        listing = agent.ask("t", "Which sources did you cite in that answer?")["answer"]
+    assert "[1]" not in answer.partition("\n\nSources:")[2]
+    assert "[1]" not in listing
+
+
+@pytest.mark.parametrize("draft", ["[1].", "- [1]", "**[1]**", "[1], [2]"])
+def test_formatted_citation_without_prose_cannot_be_an_answer(settings, draft):
+    state = ask_scripted(settings.with_overrides(verify="off"), draft)
+    assert not split_claims(draft)
+    assert state["answer"].startswith("I couldn't find sources")
+    assert "[" not in state["answer"]
+
+
+@pytest.mark.parametrize("draft", [
+    "LangGraph runs on wind turbines, right?",
+    "LangGraph runs on wind turbines. would you like details?",
+    "The sources don't cover pricing it's free.",
+])
+def test_ambiguous_question_or_clause_still_needs_support(draft):
+    assert is_assertion(draft)
+    assert not is_abstention(draft)
