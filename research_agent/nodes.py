@@ -458,8 +458,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             text += "\n\nNote: some lookups failed during research:\n" + "\n".join(f"- {e}" for e in tool_failures)
         if removed:
             text += (
-                f"\n\nNote: {removed} sentence{'s' if removed > 1 else ''} cited a source that doesn't support "
-                f"{'them' if removed > 1 else 'it'}, so I removed those citations. Treat uncited sentences with care."
+                f"\n\nNote: {removed} sentence{'s' if removed > 1 else ''} cited sources that failed the "
+                "lexical check, so I removed those citations. Treat uncited sentences with care."
             )
         if deleted:
             text += (

@@ -318,6 +318,9 @@ def test_responder_removes_an_unsupported_citation_and_says_so(settings):
     state = ask_scripted(settings, "LangGraph has a steep learning curve and poor documentation [1].")
     assert "[1]" not in state["answer"]
     assert "removed those citations" in state["answer"]
+    assert "lexical check" in state["answer"]
+    assert "doesn't support" not in state["answer"]
+    assert len(split_sentences(state["answer"])) == 1
     assert "Sources:" not in state["answer"], "nothing cited is left, so nothing is listed"
     assert state["citation_checks"][0]["action"] == "removed"
 
