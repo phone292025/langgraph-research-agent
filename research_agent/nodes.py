@@ -117,6 +117,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             question=state["question"],
             history=history,
             topic=state.get("topic", ""),
+            previous_subject=state.get("subject", ""),
             known_sources=state.get("sources", []),
             iteration=state.get("iteration", 0),
             gaps=state.get("gaps", []),
@@ -124,7 +125,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             tool_descriptions=registry.describe(),
             hybrid_search=registry.hybrid_search,
         )
-        comparison = state.get("comparison", []) if ctx.iteration else comparison_subjects(ctx.question, ctx.topic)
+        comparison = state.get("comparison", []) if ctx.iteration else ctx.comparison
         if comparison and ctx.iteration:
             return {
                 "route": "research",
@@ -187,6 +188,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
             "route": route,
             "rationale": rationale,
             "topic": topic,
+            "subject": ctx.subject if not ctx.iteration and route == "research" else ctx.previous_subject,
             "comparison": comparison,
             "plan": steps,
             "errors": errors,

@@ -50,6 +50,20 @@ class PlanContext:
     tool_descriptions: str
     max_steps: int = 5
     hybrid_search: bool = False
+    previous_subject: str = ""
+
+    @property
+    def comparison(self) -> list[str]:
+        return comparison_subjects(self.question, self.previous_subject or self.topic)
+
+    @property
+    def subject(self) -> str:
+        previous = self.previous_subject or self.topic
+        sides = self.comparison
+        if sides:
+            # "Compare it to MES" keeps the referent. A fresh pair starts with its first name.
+            return previous if previous in sides and PRONOUN_PATTERN.search(self.question) else sides[0]
+        return named_subject(self.question, previous)
 
 
 @dataclass
@@ -281,7 +295,9 @@ class OllamaReasoner:
 # A question about the conversation itself. "Summarize" alone isn't enough: "Summarize how
 # checkpoints work" is a new question, so summarizing must point back at the conversation.
 META_PATTERN = re.compile(
-    r"\b(recap|so far|remind me|what did (?:you|we)"
+    # "Summarize the research on ERP" names a subject to research, not the conversation.
+    r"^(?!(?!.*\b(?:your|our|my)\b).*\b(?:research|findings|answers?|information|sources?)\s+(?:on|about|into|regarding|of)\s+\w)"
+    r".*?\b(recap|so far|remind me|what did (?:you|we)"
     r"|summari[sz]e (?:(?:our|the|this|that|your) (?:conversation|chat|discussion|research|findings|answers?)"
     r"|what (?:we|you)|everything)"
     r"|summari[sz]e(?: (?:it|that|this))?\s*[.!?]*\s*$)",
@@ -318,8 +334,9 @@ SUBJECT_PATTERNS = [
     re.compile(r"\b(?:about|on|research|explain|describe)\s+(?:an?\s+|the\s+)?(.+?)(?:\s+and\b|[?.,]|$)", re.I),
 ]
 COMPARE_PATTERNS = [
-    re.compile(r"\b(?:compare|differences? between)\s+(.+?)\s+(?:and|with|to|vs\.?|versus)\s+(.+)$", re.I),
+    # "How does ERP compare to MES" first: the next pattern would read "compare to" as its verb.
     re.compile(r"^(?:how do(?:es)?\s+)?(.+?)\s+compare[sd]?\s+(?:to|with)\s+(.+)$", re.I),
+    re.compile(r"\b(?:compare|differences? between)\s+(.+?)\s+(?:and|with|to|vs\.?|versus)\s+(.+)$", re.I),
     re.compile(r"^(.+?)\s+(?:vs\.?|versus)\s+(.+)$", re.I),
 ]
 
@@ -338,6 +355,65 @@ ASPECT_WORDS = frozenset(
 )
 FRAMING_WORDS = ASPECT_WORDS | {"compare", "compared", "comparison", "versus", "vs"}
 MAX_SUBJECT_WORDS = 4
+# "What is ERP used for?" is about ERP: the purpose words are not part of the name.
+# Criteria, settings and presentation words after a name: "MES in detail", "MES in terms of
+# cost", "ERP in factories". A name like "human in the loop" keeps its "in".
+CONTEXT_TAIL = (
+    r"\s+(?:for|when|on the basis of|in terms of|by|on|with respect to|regarding|briefly|side by side"
+    r"|in (?:an?|the|my|our)"
+    r"|in (?:detail|depth|brief|short|general|practice|production|\w*manufactur\w*|factor(?:y|ies)|plants?"
+    r"|warehouses?|industry|industries|business(?:es)?|companies|enterprises?))\b.*$"
+)
+# "What is ERP used for in manufacturing?" is about ERP: purpose words are not part of the name either.
+PURPOSE_TAIL = re.compile(r"\s+(?:used|good|useful|needed|responsible)\b.*$|\s+for\s*$|" + CONTEXT_TAIL, re.I)
+# "What does an ERP system do?" names ERP: an acronym or a capitalized name after the first word.
+DOES_QUESTION = re.compile(r"(?:what|how|why|when|where)\s+(?:does|do|did|can|could|should|would)\b", re.I)
+PROPER_NAME = re.compile(r"(?<!^)\b(?:[A-Z][A-Z0-9]+[a-z]?|[A-Z][a-z]+[A-Z]\w*)\b")
+# "How does a checkpointer work?" names the checkpointer.
+WORKS_SUBJECT = re.compile(
+    r"(?:what|how|why)\s+(?:does|do|did|can|could|should|would)\s+(?:an?\s+|the\s+)?(.+?)\s+(?:work|do|mean|help|matter)\b",
+    re.I,
+)
+
+
+def subject_name(text: str) -> str:
+    return PURPOSE_TAIL.sub("", text.strip()).strip()
+
+
+def named_subject(question: str, previous: str = "") -> str:
+    """The subject a question names, or ``previous`` when "it" refers back to it.
+
+    A model's topic describes the conversation ("LangGraph state management"); this is the
+    name "it" stands for in a follow-up comparison ("LangGraph").
+    """
+    q = question.strip()
+    names = PROPER_NAME.findall(q)
+    does = DOES_QUESTION.match(q)
+    if not does:
+        own = SUBJECT_PATTERNS[0].search(q)
+        introduces = bool(own) and not PRONOUN_PATTERN.search(own.group(1))
+        if previous and PRONOUN_PATTERN.search(q) and not introduces:
+            return previous
+    else:
+        # "How does it handle errors?" is about the earlier subject; "What does ERP do and how
+        # does it differ?" names its own. "What does an MES record on the shop floor?" is
+        # about MES, not the shop floor.
+        after = q[does.end():].split()
+        if previous and after and (
+            PRONOUN_PATTERN.fullmatch(after[0].strip("?.,!"))
+            or (after[0].lower() in {"i", "we", "you"} and PRONOUN_PATTERN.search(q))
+        ):
+            return previous
+        if names:
+            return names[0]
+        works = WORKS_SUBJECT.match(q)
+        if works and len(works.group(1).split()) <= 4:
+            return subject_name(works.group(1))
+    for pat in SUBJECT_PATTERNS:
+        m = pat.search(question)
+        if m and len(m.group(1).split()) <= 6:
+            return subject_name(m.group(1)) or m.group(1).strip()
+    return names[0] if names else _keywords(question, limit=4)
 
 
 def comparison_subjects(question: str, topic: str) -> list[str]:
@@ -354,12 +430,12 @@ def comparison_subjects(question: str, topic: str) -> list[str]:
                 side = re.sub(r"\[\d+\]", "", side).strip()
                 # "ERP vs MES for manufacturing" names a use case after the second subject.
                 if subjects:
-                    side = re.split(r"\s+(?:for|in terms of|when|on the basis of)\s+", side, maxsplit=1, flags=re.I)[0]
+                    side = re.sub(CONTEXT_TAIL, "", side, flags=re.I)
                 else:
                     side = COMPARE_OPENER.sub("", side)
                 side = re.sub(r"^(?:an? |the )?(?:plain |simple )?", "", side.strip(), flags=re.I)
                 if PRONOUN_PATTERN.fullmatch(side):
-                    side = topic
+                    side = subject_name(topic)
                 words = tokenize(side, stemmed=False)
                 # A clause or a list, not a name: "BM25 or embeddings, BM25", "pros".
                 if (
@@ -443,13 +519,6 @@ class HeuristicReasoner:
     name = "heuristic"
 
     # ------------------------------------------------------------------ planning
-    def _subject(self, question: str) -> str:
-        for pat in SUBJECT_PATTERNS:
-            m = pat.search(question)
-            if m and len(m.group(1).split()) <= 6:
-                return m.group(1).strip()
-        return _keywords(question, limit=4)
-
     def _resolve_followup(self, question: str, topic: str) -> str:
         """Replace pronouns with the running topic so the query stands on its own."""
         if not topic or not PRONOUN_PATTERN.search(question):
@@ -502,11 +571,11 @@ class HeuristicReasoner:
                 steps=steps[: ctx.max_steps],
             )
 
-        resolved = self._resolve_followup(q, ctx.topic)
+        topic = ctx.subject
+        previous = ctx.previous_subject or ctx.topic
+        resolved = self._resolve_followup(q, previous) if topic == previous else q
         is_followup = resolved != q
-        topic = ctx.topic if (is_followup and ctx.topic) else self._subject(q)
-
-        subjects = comparison_subjects(q, ctx.topic)
+        subjects = ctx.comparison
 
         steps: list[PlanStepModel] = []
         if subjects:
@@ -522,15 +591,14 @@ class HeuristicReasoner:
             steps.append(PlanStepModel(tool="doc_search", query=resolved if ctx.hybrid_search else _keywords(resolved)))
             steps.append(PlanStepModel(tool="web_search", query=resolved))
             if DEFINITION_PATTERN.search(q) and not is_followup:
-                steps.append(PlanStepModel(tool="wikipedia", query=self._subject(q)))
+                steps.append(PlanStepModel(tool="wikipedia", query=topic))
 
         steps = [s for s in steps if s.tool not in failed] or steps
         return PlanDecision(
             action="research",
             rationale=(
                 f"Follow-up resolved to '{resolved}'." if is_followup else "New question, so gather fresh evidence."
-            )
-            + f" Planned {len(steps[: ctx.max_steps])} tool calls.",
+            ),
             topic=topic,
             steps=steps[: ctx.max_steps],
         )

@@ -89,19 +89,24 @@ def _number(name: str, default, cast):
         raise ValueError(f"{name} must be a number, not {raw!r}") from None
 
 
+def _mode(name: str, default: str) -> str:
+    """A mode name, ignoring case and surrounding spaces. Empty means the default."""
+    return os.getenv(name, "").strip().lower() or default
+
+
 def load_settings(**overrides) -> Settings:
     """Build Settings from RA_* environment variables, then apply keyword overrides."""
     fail = {t.strip() for t in os.getenv("RA_FAIL_TOOLS", "").split(",") if t.strip()}
     base = Settings(
-        llm_mode=os.getenv("RA_LLM", Settings.llm_mode),
+        llm_mode=_mode("RA_LLM", Settings.llm_mode),
         ollama_model=os.getenv("RA_OLLAMA_MODEL", Settings.ollama_model),
         ollama_url=os.getenv("RA_OLLAMA_URL", Settings.ollama_url),
         offline=_flag("RA_OFFLINE"),
         fail_tools=frozenset(fail),
         max_iterations=_number("RA_MAX_ITERATIONS", Settings.max_iterations, int),
         max_results=_number("RA_MAX_RESULTS", Settings.max_results, int),
-        verify=os.getenv("RA_VERIFY", Settings.verify).strip().lower(),
-        retrieval=os.getenv("RA_RETRIEVAL", Settings.retrieval).strip().lower(),
+        verify=_mode("RA_VERIFY", Settings.verify),
+        retrieval=_mode("RA_RETRIEVAL", Settings.retrieval),
         embed_model=os.getenv("RA_EMBED_MODEL", Settings.embed_model),
         min_similarity=_number("RA_MIN_SIMILARITY", Settings.min_similarity, float),
         db_path=os.getenv("RA_DB_PATH", Settings.db_path),

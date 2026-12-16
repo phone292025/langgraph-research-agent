@@ -759,3 +759,173 @@ def test_reopening_a_legacy_local_citation_preserves_its_number(settings):
         second = agent.ask("t", "What is LangGraph?")
     assert first["turn_source_ids"] == second["turn_source_ids"]
     assert len(first["sources"]) == len(second["sources"])
+
+
+@pytest.mark.parametrize("first", ["What is ERP used for?", "What is ERP good for?", "What is ERP for?"])
+def test_a_comparison_follow_up_resolves_it_to_the_subject_not_the_question_wording(settings, first):
+    agent = make_agent(settings)
+    agent.ask("t", first)
+    state = agent.ask("t", "How does it compare to MES?")
+    assert state["comparison"] == ["ERP", "MES"]
+    assert not state["gaps"]
+    assert "couldn't find evidence" not in state["answer"]
+
+
+@pytest.mark.parametrize("value, expected", [("Ollama", "ollama"), (" HEURISTIC ", "heuristic"), ("", "auto")])
+def test_mode_settings_ignore_case_and_treat_empty_as_the_default(monkeypatch, value, expected):
+    from research_agent.config import load_settings
+    for name in ("RA_LLM", "RA_VERIFY", "RA_RETRIEVAL"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("RA_LLM", value)
+    settings = load_settings()
+    assert settings.llm_mode == expected
+    assert settings.verify == "auto" and settings.retrieval == "auto"
+
+
+@pytest.mark.parametrize("question, sides", [
+    ("Compare ERP and MES in a factory", ["ERP", "MES"]),
+    ("Compare ERP and MES in the plant", ["ERP", "MES"]),
+])
+def test_a_comparison_ignores_the_setting_after_the_second_subject(settings, question, sides):
+    state = make_agent(settings).ask("t", question)
+    assert state["comparison"] == sides
+    assert not state["gaps"]
+
+
+def test_a_follow_up_comparison_drops_purpose_and_setting_words_from_the_topic(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is ERP used for in manufacturing?")
+    assert agent.ask("t", "How does it compare to MES?")["comparison"] == ["ERP", "MES"]
+
+
+@pytest.mark.parametrize("question, sides", [
+    ("Compare ERP and MES in detail", ["ERP", "MES"]),
+    ("How does ERP compare to MES in terms of cost and features?", ["ERP", "MES"]),
+])
+def test_comparison_criteria_are_not_part_of_the_subject(question, sides):
+    from research_agent.reasoners import comparison_subjects
+    assert comparison_subjects(question, "") == sides
+
+
+def test_a_follow_up_comparison_after_a_question_with_a_setting(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is ERP in factories?")
+    state = agent.ask("t", "How does it compare to MES?")
+    assert state["comparison"] == ["ERP", "MES"]
+    assert not state["gaps"]
+
+
+def test_a_summary_of_research_on_a_new_subject_is_researched(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is LangGraph?")
+    state = agent.ask("t", "Summarize the research on ERP.")
+    assert state["route"] == "research"
+    assert "ERP" in state["answer"]
+
+
+def test_a_follow_up_comparison_uses_the_named_subject_not_the_models_topic(settings):
+    # A model names the topic "LangGraph state management"; "it" still means LangGraph.
+    def plan(topic):
+        return PlanDecision(action="research", rationale="r", topic=topic,
+                            steps=[PlanStepModel(tool="doc_search", query="LangGraph")])
+
+    agent = make_agent(settings, ScriptedReasoner([plan("LangGraph state management")] * 4, []))
+    agent.ask("t", "What is LangGraph and how does it keep state between steps?")
+    state = agent.ask("t", "How does it compare to a plain ReAct loop?")
+    assert state["comparison"][0] == "LangGraph"
+
+
+@pytest.mark.parametrize("question", [
+    "Compare ERP and MES by cost", "Compare ERP and MES on cost", "Compare ERP and MES briefly",
+    "Compare ERP and MES side by side",
+])
+def test_comparison_instructions_are_not_part_of_the_subject(question):
+    from research_agent.reasoners import comparison_subjects
+    assert comparison_subjects(question, "") == ["ERP", "MES"]
+
+
+@pytest.mark.parametrize("question, subject", [
+    ("What does an ERP system do in a factory?", "ERP"),
+    ("What is a WMS responsible for?", "WMS"),
+    ("What does an MES record on the shop floor?", "MES"),
+])
+def test_the_named_subject_is_the_name_not_search_keywords(question, subject):
+    from research_agent.reasoners import named_subject
+    assert named_subject(question) == subject
+
+
+def test_a_comparison_after_a_what_does_question_finds_both_sides(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What does an ERP system do in a factory?")
+    state = agent.ask("t", "How does it compare to MES?")
+    assert state["comparison"] == ["ERP", "MES"] and not state["gaps"]
+
+
+def test_build_graph_resolves_the_automatic_citation_check(settings):
+    from research_agent.graph import build_graph
+    from research_agent.state import new_turn_input
+    from research_agent.tools import ToolRegistry
+
+    auto = settings.with_overrides(verify="auto")
+    graph = build_graph(ScriptedReasoner([], ["An MES handles payroll for factory workers [1]."]), ToolRegistry(auto), auto)
+    state = graph.invoke(new_turn_input("What is LangGraph?"))
+    assert "payroll" not in state["answer"].split("\n\nSources:")[0] or "[1]" not in state["answer"].split("\n\nSources:")[0]
+
+
+@pytest.mark.parametrize("question, previous, subject", [
+    ("How does BM25 rank documents?", "", "BM25"),
+    ("How does a checkpointer work?", "", "checkpointer"),
+    ("What does ERP do and how does it differ from MES?", "LangGraph", "ERP"),
+    ("How does it handle errors?", "LangGraph", "LangGraph"),
+])
+def test_named_subject_in_how_does_questions(question, previous, subject):
+    from research_agent.reasoners import named_subject
+    assert named_subject(question, previous) == subject
+
+
+def test_a_comparison_after_a_how_does_question_finds_both_sides(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "How does BM25 rank documents?")
+    state = agent.ask("t", "How does it compare to embeddings?")
+    assert state["comparison"] == ["BM25", "embeddings"] and not state["gaps"]
+
+
+@pytest.mark.parametrize("middle", [
+    "What does ERP do and how does it differ from MES?",
+    "Compare ERP and MES",
+])
+def test_followup_searches_the_new_subject_after_restart(settings, middle):
+    with ResearchAgent(settings) as agent:
+        agent.ask("t", "What is LangGraph?")
+        changed = agent.ask("t", middle)
+    with ResearchAgent(settings) as resumed:
+        state = resumed.ask("t", "How does it compare to WMS?")
+    assert state["comparison"] == ["ERP", "WMS"]
+    assert {c["query"] for c in state["tool_log"]} == {"ERP", "WMS"}
+    assert "manufacturing_systems.md#erp" in state["answer"]
+    assert "manufacturing_systems.md#wms" in state["answer"]
+    assert "langgraph" not in str(changed["tool_log"]).lower()
+
+
+def test_intervening_pronoun_question_keeps_the_subject(settings):
+    with ResearchAgent(settings) as agent:
+        agent.ask("t", "What is ERP?")
+        agent.ask("t", "How do you use it?")
+        state = agent.ask("t", "How does it compare to WMS?")
+    assert state["comparison"] == ["ERP", "WMS"]
+    assert "manufacturing_systems.md#erp" in state["answer"]
+
+
+def test_summarize_your_answer_about_a_subject_is_a_recap(settings):
+    agent = make_agent(settings)
+    agent.ask("t", "What is ERP?")
+    state = agent.ask("t", "Summarize your answer about ERP.")
+    assert state["route"] == "answer"
+
+
+def test_the_lock_follows_a_passed_in_checkpointer(tmp_path):
+    shared = str(tmp_path / "shared.sqlite")
+    one = ResearchAgent(Settings(offline=True, llm_mode="heuristic", retrieval="bm25", db_path=shared))
+    two = ResearchAgent(Settings(offline=True, llm_mode="heuristic", retrieval="bm25", db_path=str(tmp_path / "other.sqlite")),
+                        checkpointer=open_checkpointer(shared))
+    assert one._lock_path == two._lock_path

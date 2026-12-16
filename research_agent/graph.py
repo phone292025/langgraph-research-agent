@@ -73,8 +73,30 @@ else:
         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def resolve_verify(settings: Settings, reasoner: Reasoner) -> Settings:
+    """Turn RA_VERIFY=auto into the check that fits the reasoner."""
+    if settings.verify != "auto":
+        return settings
+    # The model check costs a model call per sentence. Worth it when a model wrote the
+    # answer; the heuristic only copies source sentences, so the free check is enough.
+    return settings.with_overrides(verify="model" if isinstance(reasoner, OllamaReasoner) else "lexical")
+
+
+def _database_file(checkpointer) -> str:
+    """The file behind a SQLite checkpointer, so every agent on one database shares one lock."""
+    conn = getattr(checkpointer, "conn", None)
+    if conn is None:
+        return ""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return ""
+    path = next((row[2] for row in rows if row[1] == "main"), "")
+    return str(Path(path).resolve()) if path else ""
+
+
 def build_graph(reasoner: Reasoner, registry: ToolRegistry, settings: Settings, checkpointer=None):
-    nodes = build_nodes(reasoner, registry, settings)
+    nodes = build_nodes(reasoner, registry, resolve_verify(settings, reasoner))
 
     g = StateGraph(ResearchState)
     g.add_node("planner", nodes.planner)
@@ -123,13 +145,10 @@ class ResearchAgent:
         else:
             self.reasoner_label = reasoner.name
         self.reasoner = reasoner
-        if self.settings.verify == "auto":
-            # The model check costs a model call per sentence. Worth it when a model wrote the
-            # answer; the heuristic only copies source sentences, so the free check is enough.
-            resolved = "model" if isinstance(reasoner, OllamaReasoner) else "lexical"
-            self.settings = self.settings.with_overrides(verify=resolved)
+        self.settings = resolve_verify(self.settings, reasoner)
         self._owns_checkpointer = checkpointer is None
         self.checkpointer = open_checkpointer(self.settings.db_path) if self._owns_checkpointer else checkpointer
+        self._lock_path = _database_file(self.checkpointer) or self.settings.db_path
         self.graph = build_graph(self.reasoner, self.registry, self.settings, self.checkpointer)
 
     def __enter__(self) -> ResearchAgent:
@@ -152,13 +171,13 @@ class ResearchAgent:
 
     def stream(self, thread_id: str, question: str) -> Iterator[tuple[str, dict]]:
         """Run one turn and yield ``(node_name, state_update)`` as each node finishes."""
-        with thread_lock(self.settings.db_path, thread_id):
+        with thread_lock(self._lock_path, thread_id):
             yield from self._run(thread_id, question)
 
     def ask(self, thread_id: str, question: str, on_event: Callable[[str, dict], None] | None = None) -> ResearchState:
         """Run one turn and return the state it produced."""
         # The state is read before the lock is released, so it is this turn's, not a later one's.
-        with thread_lock(self.settings.db_path, thread_id):
+        with thread_lock(self._lock_path, thread_id):
             for node, update in self._run(thread_id, question):
                 if on_event:
                     on_event(node, update)
