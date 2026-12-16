@@ -105,6 +105,16 @@ def test_answer_eval_does_not_credit_an_outage_as_abstention(settings):
         agent.checkpointer.conn.close()
 
 
+def test_heuristic_fallback_cannot_earn_credit_for_model_citations(settings):
+    from tests.test_agent import BrokenReasoner
+
+    with ResearchAgent(settings, reasoner=BrokenReasoner()) as agent:
+        cases = [{"query": "What is LangGraph?", "expect_doc": "langgraph.md#what-langgraph-is"}]
+        scores, failures = eval_answer_sources(cases, agent, False)
+    assert scores == {"keyword": [0, 1]}
+    assert len(failures) == 1 and "fell back" in failures[0]
+
+
 def test_judge_only_fails_without_a_judge(monkeypatch):
     monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "test: no server")))
     assert quality.main(["--judge-only"]) == 1
@@ -188,3 +198,191 @@ def test_judge_only_signals_disagreement(monkeypatch):
     monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (True, "ok")))
     monkeypatch.setattr(quality, "check_judge", lambda judge: {"agree": 19, "total": 20})
     assert quality.main(["--judge-only"]) != 0
+
+
+def _ollama_up_but_every_call_times_out(monkeypatch):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (True, "ok")))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("model timed out")
+
+    monkeypatch.setattr(quality.OllamaReasoner, "chat", timeout)
+
+
+def test_run_eval_fails_a_model_run_whose_turns_fell_back_to_the_heuristic(tmp_path, monkeypatch):
+    from eval import run_eval
+    _ollama_up_but_every_call_times_out(monkeypatch)
+    monkeypatch.setenv("RA_VERIFY", "lexical")
+    monkeypatch.setattr("sys.argv", ["run_eval", "--llm", "ollama"])
+    monkeypatch.setattr(run_eval, "CASES", tmp_path / "cases.json")
+    run_eval.CASES.write_text(json.dumps({"version": 1, "retrieval": [], "conversations": [
+        {"name": "x", "turns": [{"ask": "What is LangGraph?", "route": "research"}]}]}))
+    assert run_eval.main() != 0
+
+
+def test_quality_fails_a_model_run_whose_turns_fell_back_to_the_heuristic(tmp_path, monkeypatch):
+    _ollama_up_but_every_call_times_out(monkeypatch)
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality, "check_judge", lambda judge: {"agree": 20, "total": 20})
+    monkeypatch.setattr(quality, "judge_case", lambda judge, row: row.update(
+        relevant=True, faithful=True, claims=[dict(c, judge="supported") for c in row["claims"]]))
+    monkeypatch.setattr(quality, "summarize", lambda rows, judged: {})
+    assert quality.main(["--llm", "ollama", "--verify", "lexical", "--limit", "1"]) != 0
+
+
+def test_book_cases_require_an_indexed_page_even_for_folder_inputs(tmp_path, monkeypatch):
+    import pypdf
+    from types import SimpleNamespace
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    settings = Settings(kb_dir=str(tmp_path), extra_docs=(str(docs),), retrieval="bm25")
+    assert not ToolRegistry(settings).has_pdf_pages
+    (docs / "book.pdf").touch()
+    reader = SimpleNamespace(outline=[], pages=[])
+    monkeypatch.setattr(pypdf, "PdfReader", lambda path: reader)
+    assert not ToolRegistry(settings).has_pdf_pages
+    reader.pages.append(SimpleNamespace(extract_text=lambda: "Orchid flower prices. " * 10))
+    assert ToolRegistry(settings).has_pdf_pages
+
+
+def test_quality_fails_a_resumed_run_whose_earlier_case_lost_embeddings(monkeypatch, tmp_path):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setenv("RA_VERIFY", "lexical")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    real_run_case = quality.run_case
+    calls = []
+
+    def downgraded_then_stopped(agent, case, thread):
+        calls.append(case["id"])
+        if len(calls) == 2:
+            raise TimeoutError("stopped")
+        row = real_run_case(agent, case, thread)
+        if len(calls) == 1:
+            row["retrieval_warning"] = "embeddings failed; doc_search used BM25 for the rest of the run"
+        return row
+
+    monkeypatch.setattr(quality, "run_case", downgraded_then_stopped)
+    with pytest.raises(TimeoutError):
+        quality.main(["--llm", "heuristic", "--limit", "2"])
+    [partial] = tmp_path.glob("*.partial.jsonl")
+    assert quality.main(["--resume", str(partial)]) != 0
+
+
+def test_quality_fails_when_every_lookup_failed(monkeypatch, tmp_path):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setenv("RA_VERIFY", "lexical")
+    monkeypatch.setenv("RA_FAIL_TOOLS", "doc_search")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    assert quality.main(["--llm", "heuristic", "--limit", "1"]) != 0
+    [result] = tmp_path.glob("*.json")
+    row = json.loads(result.read_text(encoding="utf-8"))["rows"][0]
+    assert not row["claims"], "the agent's own lookup diagnostics are not claims"
+
+
+def test_a_failed_lookup_in_a_setup_turn_is_recorded(settings):
+    agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
+    real = agent.registry.run
+    turn = {"n": 0}
+
+    def fail_during_setup(tool, query):
+        result = real(tool, query)
+        if turn["n"] == 0:
+            result.ok, result.results, result.error = False, [], "doc_search failed: test"
+        return result
+
+    def count_turns(thread, question, on_event=None, _ask=agent.ask):
+        state = _ask(thread, question, on_event)
+        turn["n"] += 1
+        return state
+
+    agent.registry.run = fail_during_setup
+    agent.ask = count_turns
+    row = quality.run_case(agent, {"id": "fu", "setup": ["What is an MES?"], "ask": "How does it connect to the ERP?",
+                                   "expect_docs": []}, "t")
+    assert not row["lookups_ok"]
+
+
+def test_judge_only_and_resume_cannot_be_combined(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        quality.main(["--judge-only", "--resume", str(tmp_path / "run.partial.jsonl")])
+    assert exc.value.code == 2
+
+
+def test_trace_shows_invented_citation_numbers(capsys):
+    from research_agent.cli import print_event
+    check = {"action": "dropped", "cited": [1], "invented": [999], "kept": [1], "claim": "LangGraph is a library."}
+    print_event("responder", {"citation_checks": [check]})
+    assert "999" in capsys.readouterr().out
+
+
+def test_resume_requires_recorded_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("RA_EXTRA_DOCS", "")
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    partial = tmp_path / "run.partial.jsonl"
+    header = {"llm": "heuristic", "verify_arg": "lexical", "limit": 1, "label": "", "judge_check": None}
+    partial.write_text(json.dumps(header) + "\n")
+    with pytest.raises(SystemExit) as exc:
+        quality.main(["--resume", str(partial)])
+    assert exc.value.code == 2
+
+
+def test_conversation_eval_fails_a_research_turn_whose_lookups_all_failed(tmp_path):
+    from eval.run_eval import eval_conversations
+    settings = Settings(offline=True, llm_mode="heuristic", retrieval="bm25", max_iterations=1,
+                        fail_tools=frozenset({"doc_search"}), db_path=str(tmp_path / "c.sqlite"))
+    agent = ResearchAgent(settings, checkpointer=open_checkpointer(settings.db_path))
+    passed, total, failures = eval_conversations(
+        [{"name": "x", "turns": [{"ask": "What is LangGraph?", "route": "research"}]}], agent)
+    assert passed == 0 and failures
+
+
+def test_a_case_can_accept_either_of_two_sections_but_not_a_third():
+    from eval.run_eval import finds_wanted
+    case = {"expect_doc": ["patterns.md#tool-design", "patterns.md#failure-handling"]}
+    assert finds_wanted(case, ["kb/patterns.md#tool-design"])
+    assert finds_wanted(case, ["kb/patterns.md#failure-handling"])
+    assert not finds_wanted(case, ["kb/patterns.md#memory"])
+    assert not finds_wanted(case, ["kb/patterns.md#tool-design-1", "kb/old-patterns.md#tool-design"])
+
+
+def test_resume_rejects_changed_passages_at_the_same_path(monkeypatch, tmp_path):
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    doc = kb / "notes.md"
+    doc.write_text("LangGraph runs a graph.")
+    monkeypatch.setenv("RA_KB_DIR", str(kb))
+    monkeypatch.setenv("RA_RETRIEVAL", "bm25")
+    monkeypatch.setenv("RA_VERIFY", "off")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    with monkeypatch.context() as m:
+        def stopped(*args):
+            raise TimeoutError
+        m.setattr(quality, "run_case", stopped)
+        with pytest.raises(TimeoutError):
+            quality.main(["--llm", "heuristic", "--limit", "1"])
+    partial, = tmp_path.glob("*.partial.jsonl")
+    doc.write_text("LangGraph now has different evidence.")
+    with pytest.raises(SystemExit) as exc:
+        quality.main(["--resume", str(partial)])
+    assert exc.value.code == 2
+    assert partial.exists()
+
+
+def test_quality_rejects_requested_hybrid_if_embedder_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setenv("RA_RETRIEVAL", "hybrid")
+    monkeypatch.setenv("RA_VERIFY", "off")
+    monkeypatch.setattr(quality, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(quality.OllamaReasoner, "available", staticmethod(lambda *a: (False, "offline")))
+    monkeypatch.setattr("research_agent.tools.embedder_available", lambda *a: (False, "offline"))
+    assert quality.main(["--llm", "heuristic", "--limit", "1"]) != 0
+    assert not list(tmp_path.glob("*.json"))

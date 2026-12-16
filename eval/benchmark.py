@@ -4,7 +4,7 @@ import json
 from statistics import median
 from time import perf_counter
 
-from eval.run_eval import CASES
+from eval.run_eval import CASES, index_errors
 from research_agent.config import load_settings
 from research_agent.tools import ToolRegistry
 
@@ -12,11 +12,13 @@ from research_agent.tools import ToolRegistry
 def main() -> None:
     settings = load_settings(offline=True)
     cases = json.loads(CASES.read_text(encoding="utf-8"))["retrieval"]
-    has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
-    queries = [c["query"] for c in cases if has_book or not c.get("needs_book")]
     start = perf_counter()
     registry = ToolRegistry(settings)
+    if errors := index_errors(registry):
+        raise RuntimeError("; ".join(errors))
     print(f"{registry.docs_summary}, {registry.retrieval_note}, index built in {perf_counter() - start:.2f} s")
+    has_book = registry.has_pdf_pages
+    queries = [c["query"] for c in cases if has_book or not c.get("needs_book")]
 
     def run() -> float:
         start = perf_counter()

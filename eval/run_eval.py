@@ -21,17 +21,50 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import tempfile
 from pathlib import Path
 
+from research_agent.citations import cited_ids, split_sentences
 from research_agent.config import load_settings
 from research_agent.graph import ResearchAgent
-from research_agent.grounding import is_abstention, is_assertion, split_sentences
+from research_agent.grounding import is_abstention, is_assertion
+from research_agent.nodes import fallback_notes
 from research_agent.tools import ToolRegistry
 
 CASES = Path(__file__).with_name("cases.json")
+
+
+def index_errors(registry: ToolRegistry) -> list[str]:
+    """A usable fallback in chat can invalidate an evaluation."""
+    problems = list(registry.load_errors)
+    if not registry.has_documents:
+        problems.append("no local documents indexed")
+    if registry.settings.retrieval == "hybrid" and not registry.hybrid_search:
+        problems.append(f"hybrid retrieval requested but unavailable: {registry.retrieval_note}")
+    return problems
+
+
+def wanted_docs(case: dict) -> list[str]:
+    """The sections that count as a hit. A case may accept more than one."""
+    wanted = case["expect_doc"]
+    return [wanted] if isinstance(wanted, str) else list(wanted)
+
+
+def finds_wanted(case: dict, urls: list[str]) -> bool:
+    return any(matches_document(url, wanted_docs(case)) for url in urls)
+
+
+def matches_document(url: str, expected: list[str]) -> bool:
+    """Match a file and its full anchor. The optional book cases accept any PDF page."""
+    filename, _, anchor = url.rpartition("/")[2].partition("#")
+    for target in expected:
+        if target == ".pdf#page=":
+            if filename.lower().endswith(".pdf") and anchor.startswith("page="):
+                return True
+        elif target == (f"{filename}#{anchor}" if "#" in target else filename):
+            return True
+    return False
 
 
 def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) -> tuple[dict, list[str]]:
@@ -45,7 +78,7 @@ def eval_retrieval(cases: list[dict], registry: ToolRegistry, has_book: bool) ->
         result = registry.run("doc_search", case["query"])
         urls = [item["url"] for item in result.items]
         # A search that failed found nothing too, but that is an error, not a correct "no match".
-        found = not urls if case.get("expect_none") else any(case["expect_doc"] in u for u in urls)
+        found = not urls if case.get("expect_none") else finds_wanted(case, urls)
         ok = result.ok and found
         score = scores.setdefault(kind, [0, 0])
         score[0] += ok
@@ -65,6 +98,7 @@ def eval_answer_sources(cases: list[dict], agent: ResearchAgent, has_book: bool)
         if case.get("needs_book") and not has_book:
             continue
         state = agent.ask(f"citation-{i}", case["query"])
+        fallbacks = fallback_notes(state.get("errors", []))
         claims = split_sentences(state["answer"])
         cited = {n for claim in claims for n in claim.cited}
         urls = [s["url"] for s in state.get("sources", []) if s["id"] in cited]
@@ -78,12 +112,14 @@ def eval_answer_sources(cases: list[dict], agent: ResearchAgent, has_book: bool)
             )
         else:
             kind = case.get("kind", "keyword")
-            wanted = case["expect_doc"]
-            ok = any(wanted in url for url in urls)
+            wanted = " or ".join(wanted_docs(case))
+            ok = finds_wanted(case, urls)
         score = scores.setdefault(kind, [0, 0])
-        score[0] += ok
+        score[0] += ok and not fallbacks
         score[1] += 1
-        if not ok:
+        if fallbacks:
+            failures.append(f"answer '{case['query']}' fell back: {fallbacks}")
+        elif not ok:
             failures.append(f"answer '{case['query']}': wanted {wanted}, cited {urls}, errors {state['errors']}")
     return scores, failures
 
@@ -95,7 +131,9 @@ def eval_conversations(cases: list[dict], agent: ResearchAgent) -> tuple[int, in
         for turn in conv["turns"]:
             total += 1
             state = agent.ask(thread, turn["ask"])
-            problems = []
+            problems = [f"fell back: {note}" for note in fallback_notes(state.get("errors", []))]
+            if state.get("route") == "research" and not any(c["ok"] for c in state.get("tool_log", [])):
+                problems.append("every lookup failed")
             if "route" in turn and state.get("route") != turn["route"]:
                 problems.append(f"route {state.get('route')} != {turn['route']}")
             if "plan_mentions" in turn and not any(turn["plan_mentions"] in s["query"].lower() for s in state.get("plan", [])):
@@ -104,7 +142,8 @@ def eval_conversations(cases: list[dict], agent: ResearchAgent) -> tuple[int, in
             for word in turn.get("plan_mentions_all", []):
                 if word not in plan_text:
                     problems.append(f"plan never mentions '{word}'")
-            if turn.get("no_citations") and re.search(r"\[\d+\]", state.get("answer", "")):
+            cited = cited_ids(state.get("answer", ""))
+            if turn.get("no_citations") and cited:
                 problems.append("answer cites sources for a question that has none")
             if not state.get("answer", "").strip():
                 problems.append("empty answer")
@@ -112,7 +151,6 @@ def eval_conversations(cases: list[dict], agent: ResearchAgent) -> tuple[int, in
                 problems.append(f"answer lacks '{turn['answer_contains']}'")
             # Every citation in a research answer must point at a source retrieved in this thread.
             known = {s["id"] for s in state.get("sources", [])}
-            cited = {int(n) for n in re.findall(r"\[(\d+)\]", state.get("answer", ""))}
             if cited - known:
                 problems.append(f"cites unknown sources {sorted(cited - known)}")
             if problems:
@@ -137,12 +175,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         settings = base.with_overrides(offline=True, llm_mode=args.llm, db_path=str(Path(tmp) / "eval.sqlite"),
                                        embedding_cache_dir=base.cache_dir)
-        has_book = any(p.lower().endswith(".pdf") for p in settings.extra_docs)
-
         with ResearchAgent(settings) as agent:
             print(f"reasoner: {agent.reasoner_label} | citation check: {agent.settings.verify}")
             if agent.reasoner.name != args.llm:
                 return 1
+            if errors := index_errors(agent.registry):
+                print("FAIL: " + "; ".join(errors))
+                return 1
+            has_book = agent.registry.has_pdf_pages
             end_to_end = args.end_to_end
             if end_to_end:
                 r_scores, r_fail = eval_answer_sources(data["retrieval"], agent, has_book)
@@ -152,7 +192,7 @@ def main() -> int:
             if agent.registry.retrieval_warning:
                 r_fail.append(agent.registry.retrieval_warning)
 
-    print(f"eval cases v{data['version']} | book indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
+    print(f"eval cases v{data['version']} | PDF pages indexed: {has_book} | doc_search: {agent.registry.retrieval_note}")
     for kind, (ok, total) in r_scores.items():
         if end_to_end:
             label = kind if kind == "abstention" else f"{kind} cites expected source"

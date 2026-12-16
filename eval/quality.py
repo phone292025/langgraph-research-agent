@@ -43,11 +43,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from eval.run_eval import index_errors, matches_document
+from research_agent.citations import split_sentences
 from research_agent.config import PROJECT_ROOT, load_settings
-from research_agent.graph import ResearchAgent
-from research_agent.grounding import is_abstention, OllamaJudge, is_assertion, lexical_support, split_sentences
 from research_agent.evidence import turn_evidence
-from research_agent.reasoners import OllamaReasoner
+from research_agent.graph import ResearchAgent
+from research_agent.grounding import OllamaJudge, is_abstention, is_assertion, lexical_support
+from research_agent.nodes import fallback_notes
+from research_agent.reasoners import PLANNER_SYSTEM, RESPONDER_SYSTEM, OllamaReasoner
 
 HERE = Path(__file__).parent
 QUALITY_CASES = HERE / "quality_cases.json"
@@ -79,10 +82,20 @@ def check_judge(judge: OllamaJudge) -> dict:
 
 
 def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
+    fallbacks, lookups_ok = [], True
+
+    def record(turn: dict) -> None:
+        nonlocal lookups_ok
+        fallbacks.extend(fallback_notes(turn.get("errors", [])))
+        # Every research turn, setup included, needs a lookup that worked.
+        if turn.get("route") == "research" and not any(c["ok"] for c in turn.get("tool_log", [])):
+            lookups_ok = False
+
     for q in case.get("setup", []):
-        agent.ask(thread, q)
+        record(agent.ask(thread, q))
     start = time.perf_counter()
     state = agent.ask(thread, case["ask"])
+    record(state)
     seconds = time.perf_counter() - start
     by_id = {s["id"]: s for s in state.get("sources", [])}
     # Judge against the passages this turn retrieved, as the responder saw them.
@@ -93,7 +106,7 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
     claims = [c for c in sentences if c.cited or is_assertion(c.text)]
     cited_ids = list(dict.fromkeys(i for c in claims for i in c.cited))
     expect = case["expect_docs"]
-    expected_ids = {i for i, s in by_id.items() if any(e in s["url"] for e in expect)}
+    expected_ids = {i for i, s in by_id.items() if matches_document(s["url"], expect)}
     return {
         "id": case["id"],
         "ask": case["ask"],
@@ -102,7 +115,7 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
         "answer": answer,
         "evidence": [s["url"] for s in evidence],
         "cited": [by_id[i]["url"] for i in cited_ids if i in by_id],
-        "retrieved": any(e in s["url"] for s in evidence for e in expect) if expect else None,
+        "retrieved": any(s["id"] in expected_ids for s in evidence) if expect else None,
         "cited_expected": bool(expected_ids.intersection(cited_ids)) if expect else None,
         "first_citation_expected": bool(cited_ids and cited_ids[0] in expected_ids) if expect else None,
         "abstentions": sum(1 for c in sentences if not c.cited and is_abstention(c.text)),
@@ -117,6 +130,11 @@ def run_case(agent: ResearchAgent, case: dict, thread: str) -> dict:
             for c in claims
         ],
         "citation_checks": [dict(c) for c in state.get("citation_checks", [])],
+        # Turns that used the offline heuristic or skipped the check don't measure the run's settings.
+        "fallbacks": fallbacks,
+        # Saved with each row, so a resumed run still sees a downgrade from an earlier session.
+        "retrieval_warning": agent.registry.retrieval_warning,
+        "lookups_ok": lookups_ok,
         "_check_sources": by_id,
     }
 
@@ -196,7 +214,7 @@ def load_partial(path: Path) -> tuple[dict, list[dict]]:
     lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not lines or not all(isinstance(row, dict) for row in lines):
         raise ValueError("empty or invalid partial results")
-    if not {"llm", "verify_arg", "label", "limit", "judge_check"} <= lines[0].keys():
+    if not {"llm", "verify_arg", "label", "limit", "judge_check", "run_settings"} <= lines[0].keys():
         raise ValueError("missing run settings")
     if not isinstance(lines[0]["limit"], int) or lines[0]["limit"] < 0:
         raise ValueError("invalid case limit")
@@ -213,10 +231,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llm", default="ollama", choices=["ollama", "heuristic"])
     ap.add_argument("--verify", choices=["auto", "off", "lexical", "model"])
-    ap.add_argument("--judge-only", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    # A resumed run reuses its saved judge check, so it can't stand in for a fresh one.
+    mode.add_argument("--judge-only", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--label", default="", help="added to the results file name")
-    ap.add_argument("--resume", type=Path, help="a .partial.jsonl file from a stopped run")
+    mode.add_argument("--resume", type=Path, help="a .partial.jsonl file from a stopped run")
     args = ap.parse_args(argv)
 
     if args.limit < 0 or any(c in args.label for c in "/\\"):
@@ -257,16 +277,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"reasoner: {agent.reasoner_label} | verify: {verify}")
         if agent.reasoner.name != args.llm:
             return 1
+        if errors := index_errors(agent.registry):
+            print("FAIL: " + "; ".join(errors))
+            return 1
         run_settings = {
             "judge": judge.version if judge else None, "verify": verify,
             "retrieval": agent.registry.retrieval_note, "min_similarity": settings.min_similarity,
             "max_results": settings.max_results, "max_iterations": settings.max_iterations,
             "cases": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
-            "documents": hashlib.sha256(repr((settings.kb_dir, settings.extra_docs)).encode()).hexdigest(),
+            "documents": agent.registry.corpus_digest,
+            "prompts": hashlib.sha256((PLANNER_SYSTEM + RESPONDER_SYSTEM).encode()).hexdigest(),
+            "judge_cases": hashlib.sha256(JUDGE_CASES.read_bytes()).hexdigest() if judge else None,
         }
         if args.resume:
-            if header.get("run_settings", run_settings) != run_settings:
-                ap.error("case set, judge or retrieval settings changed since this run started")
+            if header["run_settings"] != run_settings:
+                ap.error("cases, evidence, prompts, judge or retrieval settings changed since this run started")
             partial = args.resume
             print(f"resuming: {len(done)} of {len(cases)} cases already done")
         else:
@@ -332,7 +357,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     partial.unlink()
     print(f"\nresults: {out}")
-    return 0
+    problems = {
+        "fell back from the configured model or check": [r["id"] for r in rows if r.get("fallbacks")],
+        "lost embeddings and used BM25": [r["id"] for r in rows if r.get("retrieval_warning")],
+        "had no successful lookup": [r["id"] for r in rows if not r.get("lookups_ok", True)],
+    }
+    for what, ids in problems.items():
+        if ids:
+            print(f"FAIL: {len(ids)} cases {what}: {', '.join(ids)}")
+    if agent.registry.retrieval_warning and not problems["lost embeddings and used BM25"]:
+        print(f"FAIL: {agent.registry.retrieval_warning}")
+        return 1
+    return 1 if any(problems.values()) else 0
 
 
 if __name__ == "__main__":
