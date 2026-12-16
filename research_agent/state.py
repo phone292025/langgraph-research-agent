@@ -2,7 +2,7 @@
 
 Two kinds of fields live here:
 
-* Thread memory that grows across turns: ``messages``, ``sources``, ``topic``,
+* Thread memory that grows across turns: ``messages``, ``sources``, ``topic``, ``subject``,
   and ``turn``, the number of questions asked so far, which the planner sets.
 * Per-turn scratch fields that ``new_turn_input`` resets for every new question:
   ``question``, ``route``, ``rationale``, ``plan``, ``iteration``,
@@ -16,7 +16,7 @@ Every other field is overwritten by whatever a node returns.
 from __future__ import annotations
 
 import operator
-from typing import Annotated, TypedDict
+from typing import Annotated, NotRequired, TypedDict
 
 
 class Message(TypedDict):
@@ -33,6 +33,7 @@ class Source(TypedDict):
     id: int  # stable citation number inside one thread: [1], [2], ...
     title: str
     url: str
+    document_id: NotRequired[str]  # stable across changes to the displayed local path
     snippet: str
     tool: str
     query: str
@@ -55,6 +56,7 @@ class ResearchState(TypedDict, total=False):
     messages: Annotated[list[Message], operator.add]
     sources: list[Source]
     topic: str
+    subject: str  # the name "it" stands for, which a model's descriptive topic can blur
     turn: int
 
     # Per-turn fields

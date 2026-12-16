@@ -748,3 +748,14 @@ def test_cli_piped_conversation_handles_restart_and_thread_switch(settings, monk
     out = capsys.readouterr().out
     assert "resumed with 1 earlier turns" in out and "(cited)" in out
     assert "other, default" in out
+
+
+def test_reopening_a_legacy_local_citation_preserves_its_number(settings):
+    with ResearchAgent(settings) as agent:
+        first = agent.ask("t", "What is LangGraph?")
+        old = [{k: v for k, v in s.items() if k != "document_id"} for s in first["sources"]]
+        agent.graph.update_state({"configurable": {"thread_id": "t"}}, {"sources": old})
+    with ResearchAgent(settings) as agent:
+        second = agent.ask("t", "What is LangGraph?")
+    assert first["turn_source_ids"] == second["turn_source_ids"]
+    assert len(first["sources"]) == len(second["sources"])

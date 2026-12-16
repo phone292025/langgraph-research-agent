@@ -22,9 +22,11 @@ def passage_sentences(text: str) -> list[str]:
         stop = match["stop"]
         if stop == "." and (_ABBREVIATION.search(sentence) or re.fullmatch(r"\d+\.", sentence)):
             continue  # Titles, initials, dotted abbreviations and numbered list prefixes.
-        if not match["citations"] and text[match.end():match.end() + 1].islower():
+        cited = match["citations"] or re.search(r"\[\d+\]\s*[.!?]+[\"'”’)]*$", sentence)
+        if not cited and text[match.end():match.end() + 1].islower():
             # A sentence doesn't start in lowercase: "Robertson et al. in the 1980s" and
-            # '"Ready!" she said' each continue the sentence before the full stop.
+            # '"Ready!" she said' each continue the sentence before the full stop. A citation
+            # before the stop ends a sentence anyway: "... steps [1]. pip installs ..."
             continue
         parts.append(sentence)
         start = match.end()
@@ -46,8 +48,10 @@ def web_url_parts(url: str) -> SplitResult | None:
         return None  # Malformed port or IPv6 address.
 
 
-def source_key(url: str) -> str:
+def source_key(url: str, document_id: str | None = None) -> str:
     """Group ordinary web URL variants without rewriting the link shown to the user."""
+    if document_id:
+        return f"local:{document_id}#{url.rpartition('#')[2]}"
     parts = web_url_parts(url)
     if parts is None:
         return url

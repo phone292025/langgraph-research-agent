@@ -7,8 +7,8 @@ An embedding model compares meaning instead.
 
 The first search embeds every chunk, in batches, and caches the vectors in
 ``data/embeddings/`` keyed by model and chunk text, so later runs only embed new or
-changed chunks. With ``nomic-embed-text`` on a laptop GPU, the 535-page book takes
-about a minute once.
+changed chunks. With ``nomic-embed-text`` on a laptop GPU, the 535-page book took
+about four minutes once.
 """
 
 from __future__ import annotations

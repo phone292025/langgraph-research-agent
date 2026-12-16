@@ -200,7 +200,7 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
         for source in sources:
             # A saved thread may already have multiple IDs for one page. Older
             # answers keep their numbers, and new searches reuse the first ID.
-            by_url.setdefault(source_key(source["url"]), source)
+            by_url.setdefault(source_key(source["url"], source.get("document_id")), source)
         next_id = max((s["id"] for s in sources), default=0) + 1
         turn_ids: list[int] = list(state.get("turn_source_ids", []))
         semantic_id = state.get("semantic_source_id")
@@ -284,8 +284,17 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
 
             for item in result.items:
                 url = item["url"] or f"{result.tool}:{item['title']}"
-                identity = source_key(url)
+                identity = source_key(url, item.get("document_id"))
                 existing = by_url.get(identity)
+                if existing is None and "document_id" in item:
+                    # Before document IDs, the short URL alone could name two files.
+                    # Upgrade an old checkpoint only when the saved passage also matches.
+                    old = by_url.get(url)
+                    if (old and old["tool"] == "doc_search" and old["title"] == item["title"]
+                            and old["snippet"] == item["snippet"]):
+                        old["document_id"] = item["document_id"]
+                        existing = by_url.pop(url)
+                        by_url[identity] = existing
                 if existing is None:
                     existing = {
                         "id": next_id,
@@ -296,6 +305,8 @@ def build_nodes(reasoner: Reasoner, registry: ToolRegistry, settings: Settings) 
                         "query": result.query,
                         "turn": turn,
                     }
+                    if "document_id" in item:
+                        existing["document_id"] = item["document_id"]
                     next_id += 1
                     sources.append(existing)
                     by_url[identity] = existing

@@ -11,13 +11,16 @@ Tools:
 
 * ``web_search``  Web text search through the ``ddgs`` package.
 * ``wikipedia``   Wikipedia search plus intro extracts through the public MediaWiki API.
-* ``doc_search``  BM25 keyword retrieval over the Markdown, text and PDF files in
-  ``knowledge_base/`` and any extra paths in ``RA_EXTRA_DOCS``.
+* ``doc_search``  BM25 with optional embeddings over the Markdown, text and PDF
+  files in ``knowledge_base/`` and any extra paths in ``RA_EXTRA_DOCS``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import re
 import threading
 from collections import Counter, defaultdict
@@ -90,7 +93,7 @@ def tokenize(text: str, stemmed: bool = True) -> list[str]:
 
 # Footnote marks a page carries in its own text, like "landed in 2021.[3][4]" or
 # "[citation needed]". Left in, they look like this app's citation numbers.
-FOOTNOTE = re.compile(r"\s*\[(?:\d+|[a-z]|citation needed|note \d+|nb \d+)\]", re.I)
+FOOTNOTE = re.compile(r"\s*\[\s*(?:\d+(?:\s*[,\u2013-]\s*\d+)*|[a-z]|citation needed|note \d+|nb \d+)\s*\]", re.I)
 
 
 def _clean_text(text: str) -> str:
@@ -243,6 +246,23 @@ def _pdf_title(path: Path) -> str:
     return re.sub(r"\s+", " ", name).strip()
 
 
+def _document_urls(files: list[Path]) -> dict[Path, str]:
+    """Lengthen all colliding display paths together, independent of indexing order."""
+    urls = {
+        path: f"{_pdf_title(path)}.pdf" if path.suffix.lower() == ".pdf" else f"{path.parent.name}/{path.name}"
+        for path in files
+    }
+    depth = 2
+    while True:
+        counts = Counter(urls.values())
+        duplicates = [p for p in files if counts[urls[p]] > 1]
+        if not duplicates:
+            return urls
+        for path in duplicates:
+            urls[path] = Path(*path.parts[-depth:]).as_posix()
+        depth += 1
+
+
 class LocalDocIndex:
     """BM25 retrieval over local documents, plus embeddings when an embedder is given.
 
@@ -252,7 +272,7 @@ class LocalDocIndex:
     embedding model fails, the index logs why and keeps working on BM25 alone.
 
     * Markdown and text files: each ``##`` heading starts a new chunk.
-    * PDF files: each page is split into passages of at most 180 words, labelled
+    * PDF files: each page is split into passages of about 180 words (a short tail joins the one before), labelled
       with the nearest outline (bookmark) entry so a citation reads like
       "Book title, p. 212 (Chapter 6. RAG and Agents)". A search returns at most
       one passage per page.
@@ -274,8 +294,6 @@ class LocalDocIndex:
     ):
         self.chunks: list[_Chunk] = []
         self._postings: dict[str, dict[int, float]] = {}
-        self._loaded: set[Path] = set()
-        self._file_urls: set[str] = set()
         self.load_errors: list[str] = []
         self.embedder = embedder
         self.min_similarity = min_similarity
@@ -284,15 +302,18 @@ class LocalDocIndex:
         # Keep recent questions in this index only. Failed calls are never cached.
         self._embed_query = lru_cache(maxsize=128)(embedder.embed_query) if embedder else None
         self._lock = threading.Lock()
-        self._load_dir(Path(kb_dir))
-        for raw in extra_paths:
-            p = Path(raw).expanduser()
-            if p.is_dir():
-                self._load_dir(p)
-            elif p.is_file():
-                self._load_file(p)
-            else:
-                self.load_errors.append(f"extra doc not found: {raw}")
+        files = list(dict.fromkeys(self._document_paths(Path(kb_dir), extra_paths)))
+        self._document_ids: dict[str, str] = {}
+        for path, url in _document_urls(files).items():
+            # A shorter display path after a configuration change still names the same file.
+            self._document_ids[url] = hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()
+            try:
+                if path.suffix.lower() == ".pdf":
+                    self._load_pdf(path, url)
+                else:
+                    self._load_markdown(path, url)
+            except Exception as exc:
+                self.load_errors.append(f"could not read {path.name}: {type(exc).__name__}: {exc}")
         n = len(self.chunks)
         if n:
             avg_len = sum(c.length for c in self.chunks) / n
@@ -317,42 +338,22 @@ class LocalDocIndex:
             for term, tf in Counter(toks).items():
                 self._postings.setdefault(term, {})[i] = tf
 
-    def _load_dir(self, folder: Path) -> None:
-        if not folder.is_dir():
-            return
-        for path in sorted(folder.iterdir()):
-            if path.suffix.lower() in {".md", ".txt", ".pdf"}:
-                self._load_file(path)
+    def _document_paths(self, kb_dir: Path, extra_paths: tuple[str, ...]) -> Iterator[Path]:
+        for root in (kb_dir, *map(Path, extra_paths)):
+            try:
+                root = root.expanduser()
+                if not root.exists():
+                    if root != kb_dir:
+                        self.load_errors.append(f"extra doc not found: {root}")
+                    continue
+                for path in sorted(root.iterdir()) if root.is_dir() else [root]:
+                    if path.suffix.lower() in {".md", ".txt", ".pdf"} and path.is_file():
+                        yield path.resolve()
+            except (OSError, RuntimeError) as exc:
+                self.load_errors.append(f"could not index {root}: {exc}")
 
-    def _load_file(self, path: Path) -> None:
-        try:
-            resolved = path.resolve()
-            if resolved in self._loaded:
-                return
-            self._loaded.add(resolved)
-            if path.suffix.lower() == ".pdf":
-                self._load_pdf(path)
-            else:
-                self._load_markdown(path)
-        except Exception as exc:  # a broken file should not stop the agent from starting
-            self.load_errors.append(f"could not read {path.name}: {type(exc).__name__}: {exc}")
-
-    def _file_url(self, path: Path, short: str) -> str:
-        # Keep familiar short citations without merging same-named documents.
-        parts = path.resolve().parent.parts
-        url = short
-        depth = 1
-        while url in self._file_urls and depth <= len(parts):
-            url = "/".join((*parts[-depth:], path.name))
-            depth += 1
-        if url in self._file_urls:
-            raise ValueError(f"duplicate document URL for {path.name}")
-        self._file_urls.add(url)
-        return url
-
-    def _load_markdown(self, path: Path) -> None:
+    def _load_markdown(self, path: Path, url: str) -> None:
         text = path.read_text(encoding="utf-8")
-        url = self._file_url(path, f"{path.parent.name}/{path.name}")
         anchors: set[str] = set()
         doc_title = path.stem.replace("_", " ").title()
         title_match = re.search(r"^# (.+)$", text, flags=re.M)
@@ -375,7 +376,7 @@ class LocalDocIndex:
                 anchors.add(anchor)
                 self._add(f"{doc_title}: {heading}", f"{url}#{anchor}", body)
 
-    def _load_pdf(self, path: Path) -> None:
+    def _load_pdf(self, path: Path, file_url: str) -> None:
         import logging
 
         from pypdf import PdfReader
@@ -383,7 +384,8 @@ class LocalDocIndex:
         logging.getLogger("pypdf").setLevel(logging.ERROR)  # font warnings are noise here
         reader = PdfReader(str(path))
         title = _pdf_title(path)
-        file_url = self._file_url(path, f"{title}.pdf")
+        if "/" in file_url:
+            title = file_url.rsplit(".", 1)[0]
 
         # Map each page to the outline entry that starts on or before it.
         starts: list[tuple[int, str]] = []
@@ -394,7 +396,9 @@ class LocalDocIndex:
                     walk(item)
                     continue
                 try:
-                    starts.append((reader.get_destination_page_number(item), str(item.title)))
+                    page_no = reader.get_destination_page_number(item)
+                    if page_no is not None and page_no >= 0:
+                        starts.append((page_no, str(item.title)))
                 except Exception:
                     pass
 
@@ -423,7 +427,7 @@ class LocalDocIndex:
 
     @staticmethod
     def split_page(text: str, size: int) -> list[str]:
-        """Passages of at most ``size`` words. A short leftover joins the passage before it.
+        """Passages of about ``size`` words. A short leftover joins the passage before it, so one can run longer.
 
         A page of 185 words would otherwise end in a five-word passage too short to keep,
         and its words would be in no passage at all.
@@ -550,13 +554,26 @@ class LocalDocIndex:
             if len(selected) == k:
                 break
 
+        # Chunks that both lists rank outscore the semantic leader in fusion. Keep it in the
+        # last slot, because the evidence filter admits a paraphrase only through that match.
+        if semantic and semantic[0] not in selected:
+            lead_url = self.chunks[semantic[0]].url
+            same = [n for n, i in enumerate(selected) if self.chunks[i].url == lead_url]
+            if same:
+                selected[same[0]] = semantic[0]
+            elif len(selected) < k:
+                selected.append(semantic[0])
+            else:
+                selected[-1] = semantic[0]
+
         if len(selected) == k:
             self._diversify(selected, semantic, q_terms)
 
         results = []
         for i in selected:
             c = self.chunks[i]
-            item: dict = {"title": c.title, "url": c.url}
+            document_id = self._document_ids[c.url.rpartition("#")[0]]
+            item: dict = {"title": c.title, "url": c.url, "document_id": document_id}
             if semantic and i == semantic[0]:
                 item["best_semantic_match"] = True
                 # The embedding describes the entire chunk. A three-sentence
@@ -633,6 +650,22 @@ class ToolRegistry:
     @property
     def docs_summary(self) -> str:
         return self._index.sources_summary
+
+    @property
+    def has_pdf_pages(self) -> bool:
+        return any(".pdf#page=" in chunk.url.lower() for chunk in self._index.chunks)
+
+    @property
+    def corpus_digest(self) -> str:
+        """Fingerprint the actual passages and their order for resumable evaluations."""
+        digest = hashlib.sha256()
+        for chunk in self._index.chunks:
+            digest.update(json.dumps([chunk.url, chunk.title, chunk.text]).encode())
+        return digest.hexdigest()
+
+    @property
+    def has_documents(self) -> bool:
+        return bool(self._index.chunks)
 
     @property
     def retrieval_warning(self) -> str:

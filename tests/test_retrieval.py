@@ -415,3 +415,91 @@ def test_nonfinite_cached_vector_is_rebuilt(tmp_path, monkeypatch):
     path.write_text(json.dumps({key: bad}))
     vectors = OllamaEmbedder("model", "http://x", str(tmp_path)).embed_documents(["orchid"])
     assert vectors == [array("f", [1.0, 0.0])]
+
+
+def test_the_strongest_semantic_match_keeps_a_slot_when_keyword_hits_fill_the_list(tmp_path):
+    # Four sections share the query's words; the one that answers it shares none. Fusion
+    # ranks chunks found by both lists first, which pushed the semantic leader out.
+    (tmp_path / "notes.md").write_text(
+        "## A\nAgents remember state steps.\n## B\nAgents remember state.\n"
+        "## C\nAgents remember steps.\n## D\nAgents state steps.\n## Saved\nCheckpoints persist progress.\n"
+    )
+
+    class Leader(FakeEmbedder):
+        def embed_documents(self, texts):
+            return [_normalize([1, 0.4])] * 4 + [_normalize([1, 0])]
+
+        def embed_query(self, text):
+            return array("f", [1, 0])
+
+    index = LocalDocIndex(str(tmp_path), embedder=Leader(), min_similarity=0.5)
+    hits = index.search("How do agents remember state across steps?", 3)
+    assert len(hits) == 3
+    assert any(h.get("best_semantic_match") and h["title"] == "Notes: Saved" for h in hits)
+
+
+def test_grouped_footnote_marks_are_removed():
+    from research_agent.tools import _clean_text
+    assert _clean_text("It landed in 2021.[2, 3] It grew.[4-6] Done.[7–9]") == "It landed in 2021. It grew. Done."
+
+
+def test_same_named_documents_keep_their_urls_whatever_the_load_order(tmp_path):
+    files = []
+    for name in ("north", "south"):
+        path = tmp_path / name / "yearly" / "reports" / "status.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"## Sales\nOrchid sales in {name}.")
+        files.append(str(path))
+    kb = tmp_path / "kb"
+    kb.mkdir()
+
+    def urls(paths):
+        return {h["snippet"].split()[-1].rstrip("."): h["url"] for h in LocalDocIndex(str(kb), extra_paths=paths).search("orchid", 3)}
+
+    assert urls(tuple(files)) == urls(tuple(reversed(files)))
+
+
+def test_reopening_thread_does_not_swap_same_named_documents(tmp_path):
+    from research_agent.evidence import turn_evidence
+
+    files = []
+    for region in ("North", "South"):
+        path = tmp_path / region / "yearly" / "reports" / "status.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"# {region}\n## Budget\nOrchid budget in {region}.")
+        files.append(str(path))
+    settings = Settings(llm_mode="heuristic", retrieval="bm25", offline=True,
+                        kb_dir=str(tmp_path), db_path=str(tmp_path / "thread.sqlite"))
+    for paths in (files, files[::-1], files[1:], files[:1]):
+        with ResearchAgent(settings.with_overrides(extra_docs=tuple(paths))) as agent:
+            state = agent.ask("t", "orchid budget")
+        assert len(state["sources"]) == 2
+        for source in turn_evidence(state):
+            assert source["title"].split(":")[0] in source["snippet"]
+
+
+def test_duplicate_pdf_titles_have_distinct_stable_labels_and_pages(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import pypdf
+
+    files = []
+    for region in ("North", "South"):
+        path = tmp_path / region / "reports" / "Budget.pdf"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        files.append(str(path))
+
+    def read(path):
+        region = Path(path).parents[1].name
+        page = SimpleNamespace(extract_text=lambda: f"Orchid sales in {region}. " * 10)
+        return SimpleNamespace(outline=[], pages=[page])
+
+    monkeypatch.setattr(pypdf, "PdfReader", read)
+    for paths in (files, files[::-1]):
+        hits = LocalDocIndex(str(tmp_path), tuple(paths)).search("orchid", 3)
+        assert len(hits) == 2
+        for hit in hits:
+            region = "North" if "North" in hit["snippet"] else "South"
+            assert region in hit["title"] and region in hit["url"]
